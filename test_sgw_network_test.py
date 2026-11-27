@@ -230,6 +230,17 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(monitor.shutdown_threads, [worker])
         self.assertFalse(stop.is_set())
 
+    def test_integration_logs_reason_for_missing_root(self):
+        monitor = SimpleNamespace(stop_event=threading.Event(), shutdown_threads=[], log=Mock())
+        with patch.object(diagnostic.os, "name", "posix"), \
+                patch.object(diagnostic.os, "geteuid", return_value=1000, create=True):
+            worker = sgw_integration.start_network_service(monitor, [])
+            worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        monitor.log.assert_called_once()
+        self.assertIn("run as root (sudo)", monitor.log.call_args.args[1])
+        self.assertFalse(monitor.stop_event.is_set())
+
     def test_monitor_stops_and_joins_background_service(self):
         stop = threading.Event()
         exited = threading.Event()

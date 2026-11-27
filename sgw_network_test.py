@@ -168,10 +168,22 @@ def probe(address, source, target_port):
         log(f"TCP probe {address}:{target_port}: failed: {exc}")
 
 
-def parser():
-    command = argparse.ArgumentParser(
+class NetworkArgumentParser(argparse.ArgumentParser):
+    def __init__(self, *args, raise_errors=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.raise_errors = raise_errors
+
+    def error(self, message):
+        if self.raise_errors:
+            raise RuntimeError(message)
+        super().error(message)
+
+
+def parser(raise_errors=False):
+    command = NetworkArgumentParser(
         description="Observe SGW DNS, TCP and TLS on an isolated test network.",
-        epilog="DoIP routing activation, ECU mapping and the FMA API are not implemented."
+        epilog="DoIP routing activation, ECU mapping and the FMA API are not implemented.",
+        raise_errors=raise_errors,
     )
     command.add_argument("--hostname", required=True, type=dns_name,
                          help="exact SGW DNS hostname to answer")
@@ -199,7 +211,7 @@ def parser():
 
 
 def main(argv=None, stop_event=None):
-    command = parser()
+    command = parser(raise_errors=stop_event is not None)
     args = command.parse_args(argv)
     answer_ip = args.answer_ip or args.local_ip
     records = {args.hostname: answer_ip}
