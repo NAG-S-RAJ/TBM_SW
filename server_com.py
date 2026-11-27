@@ -71,7 +71,7 @@ AUTH_SECRET = "FOTA_DEMO_SECRET"
 
 SERVER_WS = "wss://fota-server-v2-0.onrender.com/ws"
 
-DOWNLOAD_DIR = r"C:\FirmwareFiles" if os.name == "nt" else "/home/pi/FirmwareFiles"
+DOWNLOAD_DIR = r"C:\FirmwareFiles" if os.name == "nt" else "/home/admin/Downloads"
 monitor = None
 VIN = ""
 transfer_enabled = True
