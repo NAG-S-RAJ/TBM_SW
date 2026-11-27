@@ -1,5 +1,7 @@
 """Live log window, SGW traffic capture and save-on-exit for the TBM scripts (Linux: tcpdump, Windows: Wireshark)."""
 
+"""TBM log UI, WebSocket instrumentation, traffic capture, and capture upload."""
+
 import datetime
 import getpass
 import json
@@ -24,11 +26,11 @@ except ImportError:
     _ClientWebSocketApp = None
 
 if os.name == "nt":
-    from proxy_auth import enable_windows_proxy_auth
+    from .proxy_auth import enable_windows_proxy_auth
 else:
     def enable_windows_proxy_auth(report=None):
         return None
-from sgw_decoder import decode_frame, parse_hex_lines, parse_tshark_hex_lines
+from .sgw_decoder import decode_frame, parse_hex_lines, parse_tshark_hex_lines
 
 IS_WINDOWS = os.name == "nt"
 SGW_MAC = os.getenv("SGW_MAC", "ec:fa:03:00:cb:11")
@@ -99,7 +101,7 @@ WebSocketApp = _ClientWebSocketApp or _SyncWebSocketApp
 
 
 class _LogStream:
-    """Mirrors print() output into the monitor while still writing to the terminal."""
+    """Mirror complete print() lines into the monitor while preserving terminal output."""
 
     def __init__(self, monitor, original):
         self.monitor = monitor
@@ -139,11 +141,12 @@ class TbmMonitor:
         self.server_connected = False
         self.approved = False
         self.stop_event = threading.Event()
-        self.shutdown_threads = []
+        self.shutdown_callbacks = []
         self.capture_file = None
         self.capture_processes = []
         self.started_at = datetime.datetime.now()
         self._terminal = sys.stdout
+        # Redirect prints from legacy TBM handlers into the same UI/log pipeline.
         sys.stdout = _LogStream(self, sys.stdout)
         try:
             enable_windows_proxy_auth(report=lambda message: self.log("TBM", message))
@@ -157,7 +160,7 @@ class TbmMonitor:
         line = f"{datetime.datetime.now().strftime('%H:%M:%S.%f')[:-3]} [{source}] {text.rstrip()}"
         with self.lock:
             self.lines.append(line)
-            # Lines logged before approval are kept and forwarded once the server accepts this TBM.
+            # Keep relevant logs until approval; the server drops log batches from unapproved VINs.
             if source in FORWARDED_SOURCES:
                 if len(self.tbm_pending) < 1000:
                     self.tbm_pending.append(line[:400])
@@ -170,6 +173,7 @@ class TbmMonitor:
     # ---------------------------------------------------------------- websocket
 
     def create_websocket(self, url, on_open, on_message, on_error, on_close):
+        """Wrap the selected WebSocket client to log traffic and track approval state."""
         monitor = self
         parsed_url = urlsplit(url)
         http_scheme = {"ws": "http", "wss": "https"}.get(parsed_url.scheme)
@@ -470,10 +474,11 @@ class TbmMonitor:
 
     def _shutdown_connection(self):
         self.stop_event.set()
-        for worker in self.shutdown_threads:
-            worker.join(timeout=10)
-            if worker.is_alive():
-                self.log("TBM", "WARNING background service did not stop within 10 seconds")
+        for callback in self.shutdown_callbacks:
+            try:
+                callback()
+            except Exception as error:
+                self.log("TBM", f"ERROR stopping background service: {error}")
         ws = self.ws
         if ws is not None:
             try:

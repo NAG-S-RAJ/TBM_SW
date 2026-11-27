@@ -2,5 +2,5 @@ requests
 urllib3
 websocket-client
 websockets
-dnslib
 doipclient
+dnslib

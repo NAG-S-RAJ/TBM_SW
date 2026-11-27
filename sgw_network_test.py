@@ -64,6 +64,8 @@ def dns_record(value):
 
 
 class SampleDNSResolver:
+    """Answer configured A records with the non-authoritative flags used by the sample capture."""
+
     def __init__(self, records, ttl):
         self.records = records
         self.ttl = ttl
@@ -71,7 +73,7 @@ class SampleDNSResolver:
     def resolve(self, request, handler):
         from dnslib import A, QTYPE, RCODE, RR
 
-        response = request.reply(ra=1, aa=0)
+        response = request.reply(ra=1, aa=0)  # Match the sample's recursion-available, non-authoritative flags.
         question = request.q
         name = str(question.qname).rstrip(".").lower()
         if name not in self.records or question.qclass != 1:
@@ -88,6 +90,7 @@ class SampleDNSResolver:
 
 
 def create_listener(address, listen_port):
+    """Bind a reusable IPv4 TCP listener; the OS network stack owns TCP handshakes."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -105,7 +108,9 @@ def handle_tcp_observation(connection, peer, expected_ip):
         if peer[0] != expected_ip:
             log(f"TCP observation rejected unexpected peer {peer[0]}")
             return
-        log(f"TCP connection established from {peer[0]}:{peer[1]}; TLS is not enabled")
+        # accept() returns only after the OS completes the TCP handshake and sends SYN-ACK.
+        log(f"TCP 3-way handshake complete with {peer[0]}:{peer[1]}; "
+            "kernel sent SYN-ACK; TLS is not enabled")
         connection.settimeout(10)
         try:
             data = b""
@@ -239,6 +244,7 @@ def parser(raise_errors=False):
 
 
 def main(argv=None, stop_event=None):
+    """Run DNS, optional listeners, and packet capture until interrupted or stopped."""
     command = parser(raise_errors=stop_event is not None)
     args = command.parse_args(argv)
     answer_ip = args.answer_ip or args.local_ip
@@ -269,10 +275,11 @@ def main(argv=None, stop_event=None):
     listeners = []
     dns_servers = []
     stop = stop_event if stop_event is not None else threading.Event()
-    endpoint_ip = args.endpoint_ip or args.local_ip
+    endpoint_ip = args.endpoint_ip or args.local_ip  # Bind the TCP listener to the address returned to the SGW.
     try:
         if args.tcp_only:
-            listener = create_listener(endpoint_ip, args.tls_port)
+            # The endpoint IP must be assigned/routed to this host for the kernel listener to answer.
+            listener = create_listener(endpoint_ip, args.tls_port)  # OS TCP stack sends SYN-ACK for this listening socket.
             listeners.append(listener)
             threading.Thread(target=serve, args=(listener, lambda connection, peer:
                              handle_tcp_observation(connection, peer, args.sgw_ip), stop),

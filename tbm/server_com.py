@@ -1,6 +1,8 @@
+"""WebSocket registration, authentication, campaign handling, and progress reporting."""
+
 import json
 import threading
-from campaign_control import CampaignControl, CampaignStopped
+from .campaign_control import CampaignControl, CampaignStopped
 
 campaign_control = CampaignControl()
 import time
@@ -10,7 +12,7 @@ import os
 import socket
 import re
 import subprocess
-from sgw_com import transfer_firmware_to_sgw
+from .sgw_com import transfer_firmware_to_sgw
 
 # ============================================================
 # RASPBERRY PI DEVICE ID / VIN GENERATION
@@ -80,14 +82,16 @@ approved = False
 rejected = False
 
 def initialize(client_monitor, simulate_transfer=False):
+    """Bind the monitor and construct a stable platform-specific VIN before connecting."""
     global monitor, VIN, transfer_enabled
 
     monitor = client_monitor
+    # Simulation preserves cloud campaign flow but deliberately skips physical SGW transfer.
     transfer_enabled = not simulate_transfer
     hostname = re.sub(r"[^A-Z0-9]", "", socket.gethostname().upper())
     device_id = get_device_id()
     device_id_clean = re.sub(r"[^A-Z0-9]", "", device_id.upper())
-    suffix_length = 4 if os.name == "nt" else 8
+    suffix_length = 4 if os.name == "nt" else 8  # Keep the VIN suffix convention for each device platform.
     VIN = f"VH_{hostname}_{device_id_clean[-suffix_length:]}"
     monitor.vin = VIN
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
@@ -121,7 +125,7 @@ def heartbeat(ws):
 
             break
 
-        time.sleep(10)
+        time.sleep(10)  # Server heartbeat cadence.
 
 
 # ============================================================
@@ -177,6 +181,7 @@ def on_open(ws):
 # ============================================================
 
 def on_message(ws, message, campaign_worker=False):
+    """Handle cloud auth and campaign messages; campaign workers re-enter this handler separately."""
 
     global approved
     global rejected
@@ -194,7 +199,8 @@ def on_message(ws, message, campaign_worker=False):
             campaign_control.stop(data["campaign_id"])
             return
         if data.get("type") == "campaign" and not campaign_worker:
-            campaign_control.start(ws, data, lambda worker_ws: on_message(worker_ws, message, True))
+            # Keep campaign downloads off the WebSocket receive loop so stop and heartbeat messages remain responsive.
+            campaign_control.start(ws, data, lambda worker_ws: on_message(worker_ws, message, True))  # Mark worker messages to avoid spawning another worker.
             return
 
     except json.JSONDecodeError:
@@ -218,6 +224,7 @@ def on_message(ws, message, campaign_worker=False):
 
         challenge = data["challenge"]
 
+        # The server verifies this same digest using its configured shared secret; the challenge is not encrypted.
         response = hashlib.sha256(
             (
                 challenge +
@@ -253,6 +260,7 @@ def on_message(ws, message, campaign_worker=False):
 
     elif msg_type == "approved":
 
+        # Heartbeats are withheld until operator approval so the server cannot treat a pending VIN as online.
         approved = True
 
         print(
@@ -326,6 +334,8 @@ def on_message(ws, message, campaign_worker=False):
             })
         )
 
+        # Acknowledge receipt before downloading so the server can distinguish delivery from deployment progress.
+
         try:
 
             # =================================================
@@ -374,6 +384,7 @@ def on_message(ws, message, campaign_worker=False):
                         })
                     )
 
+                    # Do not transfer a file whose bytes differ from the server-provided digest.
                     return
 
                 print(
@@ -426,6 +437,7 @@ def on_message(ws, message, campaign_worker=False):
                         })
                     )
 
+                    # Stop the campaign before either ECU transfer if this image failed verification.
                     return
 
                 print(
@@ -450,6 +462,7 @@ def on_message(ws, message, campaign_worker=False):
                 firmware_to_transfer.append(spaak_path)
 
             if transfer_enabled:
+                # Only checksum-verified files reach the SGW transfer module.
                 try:
                     for firmware_path in firmware_to_transfer:
                         ws.check_active()
@@ -469,10 +482,11 @@ def on_message(ws, message, campaign_worker=False):
 
                 print("All required firmware files transferred to laptop successfully.")
             else:
+                # Simulation exercises server messaging only; it does not install firmware or update an ECU.
                 print("Firmware transfer skipped in simulation mode.")
 
             # =================================================
-            # SIMULATE UPDATE PROGRESS
+            # DEMO PROGRESS: this loop is illustrative and is not reported by the SGW/ECU.
             # =================================================
 
             for progress in range(
@@ -622,6 +636,7 @@ def on_close(
 # ============================================================
 
 def connection_loop():
+    """Reconnect the cloud WebSocket until the monitor requests shutdown."""
 
     global approved, rejected
 

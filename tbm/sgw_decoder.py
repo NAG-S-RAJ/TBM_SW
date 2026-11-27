@@ -1,5 +1,7 @@
 """Decodes raw Ethernet frames captured from the SGW into one-line, human-readable summaries."""
 
+"""Decode captured Ethernet, IP, transport, DoIP/UDS, and SOME/IP frames for TBM logs."""
+
 import ipaddress
 import re
 import struct
@@ -77,6 +79,7 @@ def mac_text(raw):
 
 
 def decode_uds(data):
+    """Summarize common UDS service, subfunction, identifier, and negative-response bytes."""
     if not data:
         return "UDS (empty)"
     sid = data[0]
@@ -113,6 +116,7 @@ def decode_uds(data):
 
 
 def decode_doip(payload):
+    """Walk length-prefixed DoIP messages and decode diagnostic payload summaries."""
     messages = []
     offset = 0
     while len(payload) - offset >= 8:
@@ -145,6 +149,7 @@ def decode_doip(payload):
 
 
 def decode_someip(payload):
+    """Decode SOME/IP headers and the service-discovery entry subset used in logs."""
     if len(payload) < 16:
         return None
     service, method, length, client, session, protocol, interface, msg_type, return_code = \
@@ -191,6 +196,7 @@ def decode_application(payload, source_port, destination_port, transport):
 
 
 def decode_transport(protocol, data):
+    """Decode the transport header and pass its payload to the matching application decoder."""
     if protocol == 6 and len(data) >= 20:
         source, destination, _, _, offset_flags = struct.unpack_from("!HHIIH", data)
         header_length = (offset_flags >> 12) * 4
@@ -226,6 +232,7 @@ def decode_frame(frame, sgw_mac):
     ethertype = struct.unpack_from("!H", frame, 12)[0]
     offset = 14
     vlan = ""
+    # VLAN tags add four-byte headers and may be stacked (802.1Q/QinQ).
     while ethertype in (0x8100, 0x88A8) and len(frame) >= offset + 4:
         tci, ethertype = struct.unpack_from("!HH", frame, offset)
         vlan += f" VLAN {tci & 0x0FFF} prio {tci >> 13}"

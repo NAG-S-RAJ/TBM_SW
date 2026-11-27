@@ -1,10 +1,20 @@
 # TBM Software
 
-`run.py` is the single TBM entry point. `server_com.py` handles server
-registration, campaigns, downloads and progress; `sgw_com.py` handles SGW
-Ethernet connectivity and firmware transfer. `campaign_control.py`,
-`tbm_monitor.py`, `sgw_decoder.py` and the SGW network diagnostic provide
-shared support. Server code remains in `FOTA_Server/FOTA_Server_v2.0`.
+`run.py` is the single TBM entry point. The `tbm/` folder contains the runtime
+modules, organized by responsibility:
+
+| File | Responsibility |
+| --- | --- |
+| `tbm/server_com.py` | Server registration, campaigns, downloads and progress |
+| `tbm/sgw_com.py` | SGW connectivity checks and HTTP firmware transfer |
+| `tbm/sgw_responder.py` | TBM-owned SGW DNS, TCP/TLS, mapping observation and capture |
+| `tbm/campaign_control.py` | Campaign workers, cancellation and downloads |
+| `tbm/tbm_monitor.py` | TBM logging, WebSocket monitoring and packet capture |
+| `tbm/sgw_decoder.py` | Captured Ethernet and diagnostic protocol decoding |
+| `tbm/proxy_auth.py` | Windows proxy authentication |
+| `sgw_network_test.py` | Standalone SGW DNS, TCP and TLS diagnostic |
+
+Server code remains in `FOTA_Server/FOTA_Server_v2.0`.
 
 Create an environment and install the TBM dependencies:
 
@@ -23,26 +33,66 @@ python3 run.py
 skip firmware transfer. `--simulate-transfer` also skips transfer in Ethernet
 mode; progress and completion in simulation do not confirm an ECU update.
 
-For the Raspberry Pi Ethernet TBM and SGW DNS diagnostic together, run only on
-an isolated, authorized test network:
+For the TBM's own SGW DNS response and TCP handshake, use an isolated,
+authorized test network. Confirm `192.168.4.35` is assigned to `eth0` and
+`10.187.104.92` is not used by another device. Temporarily add the latter
+address, then start the TBM with its responder:
 
 ```sh
-sudo .venv/bin/python run.py --mode ethernet --sgw-network
+sudo ip addr add 10.187.104.92/32 dev eth0
+sudo .venv/bin/python run.py --sgw-responder
 ```
 
-The network service requires `tcpdump`, `dnslib`, an available port 53 and the
-configured Pi Ethernet address. It answers `certmanager.stage.nafta.fcagsdp.com`
-with `10.187.104.92`, using a TTL of 300 and the sample DNS response flags.
-It records a separate timestamped SGW network capture in the working directory.
-The TBM monitor also records its own capture and logs. Stopping the TBM stops
-the network service. The network service logs startup errors in the TBM monitor;
-the TBM itself continues running if the service fails.
+The TBM responds to `certmanager.stage.nafta.fcagsdp.com` with `10.187.104.92`,
+TTL 300, and the sample DNS flags. It listens on `10.187.104.92:443`; Linux
+performs the TCP handshake. Without a certificate the responder observes incoming
+data but does not complete TLS. It also starts a separate `tcpdump` capture with
+a timestamped filename; the TBM monitor keeps its own capture and logs.
+Stopping the TBM stops the responder and both captures.
+The previous spelling `--sgw-network` is also accepted, as are `--local-ip`,
+`--answer-ip`, `--endpoint-ip`, and `--sgw-ip` for lab overrides. A listener
+address must be assigned to the Pi before starting; a missing address, port
+conflict, or insufficient permission causes startup to fail.
 
-Network options can follow `--sgw-network`, for example:
+Optional responder settings include `--hostname`, `--record HOSTNAME=IP`,
+`--dns-ttl`, `--interface`, `--capture`, `--tls-port`, `--listen-mapping`, and
+`--probe`. Port probes actively connect to SGW ports 13400, 2100 and 443 and
+are disabled unless requested. The mapping listener observes incoming data on
+port 2100 but does not implement or reply using the ECU-mapping protocol.
+`--interface` selects the dedicated SGW capture interface; set the existing
+`CAPTURE_INTERFACE` environment variable separately for the TBM monitor capture.
+
+To accept TLS, provide `--cert` and `--key` for a server certificate trusted by
+the SGW. `--client-ca` additionally requires and verifies a client certificate.
+The TLS observer records the HTTP method and path and responds with HTTP 501;
+it is not an FMA API. Do not combine certificate options with `--tcp-only`.
+
+After the test, remove the address only if it was added for this test:
 
 ```sh
-sudo .venv/bin/python run.py --mode ethernet --sgw-network --answer-ip 192.168.4.35
+sudo ip addr del 10.187.104.92/32 dev eth0
 ```
+
+The SGW diagnostic is independent of the TBM and uses a separate dependency
+file. Install its Python dependency when using `--sample-dns-flags`:
+
+```sh
+.venv/bin/python -m pip install -r sgw_requirements.txt
+```
+
+Run the diagnostic separately on an isolated, authorized test network:
+
+```sh
+sudo .venv/bin/python sgw_network_test.py \
+	--hostname certmanager.stage.nafta.fcagsdp.com \
+	--answer-ip 10.187.104.92 --sample-dns-flags --dns-ttl 300 \
+	--capture sgw-network-test.pcap
+```
+
+The diagnostic requires `tcpdump`, an available port 53, and the configured Pi
+Ethernet address. It saves its own packet capture. The TBM monitor separately
+captures and logs traffic; stopping either process does not stop the other. Do
+not start both responders on the same addresses and ports at the same time.
 
 Use `--cert` and `--key` with a server certificate trusted by the SGW to enable
 the optional port 443 TLS listener. The returned DNS address must lead to the
@@ -57,21 +107,20 @@ Temporarily assign it to the Pi, then start the TCP-only listener:
 
 ```sh
 sudo ip addr add 10.187.104.92/32 dev eth0
-sudo .venv/bin/python run.py --sgw-network --tcp-only --endpoint-ip 10.187.104.92
+sudo .venv/bin/python sgw_network_test.py \
+	--hostname certmanager.stage.nafta.fcagsdp.com \
+	--answer-ip 10.187.104.92 --sample-dns-flags --dns-ttl 300 \
+	--tcp-only --endpoint-ip 10.187.104.92 --capture sgw-tcp-test.pcap
 ```
 
-This accepts TCP on port 443 and reports data consistent with a TLS ClientHello,
-then closes the connection without completing TLS or responding to HTTP. After
-the test, remove the address only if it was added for this test:
+The SGW SYN should now receive a kernel-generated SYN-ACK from the Pi; after
+the SGW's final ACK, the listener logs that the TCP 3-way handshake completed.
+It may report a TLS ClientHello, but then closes without completing TLS or
+responding to HTTP. After the test, remove the address only if it was added for
+this test:
 
 ```sh
 sudo ip addr del 10.187.104.92/32 dev eth0
-```
-
-The standalone SGW diagnostic remains available through the master launcher:
-
-```sh
-sudo .venv/bin/python run.py --mode network --hostname certmanager.stage.nafta.fcagsdp.com
 ```
 
 To check the SGW's DoIP TCP port and request its vehicle identification on an
@@ -85,4 +134,5 @@ This only checks TCP connectivity and performs a UDP identification request;
 it does not activate routing, send UDS commands, or transfer firmware. A lack of
 identification response does not by itself prove the TCP DoIP service is absent.
 
-Run the diagnostic tests with `python3 -m unittest test_sgw_network_test -v`.
+Install both dependency files to run the combined tests, then run
+`python3 -m unittest test_sgw_network_test -v`.

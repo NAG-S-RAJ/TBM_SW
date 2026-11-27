@@ -1,3 +1,5 @@
+"""Loopback tests for the TBM's DNS, TCP/TLS observation, DoIP, and campaign paths."""
+
 import contextlib
 import hashlib
 import io
@@ -6,6 +8,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -20,14 +23,297 @@ from doipclient.client import Parser
 from doipclient.messages import VehicleIdentificationRequest, VehicleIdentificationResponse
 
 import sgw_network_test as diagnostic
-import sgw_integration
 import run as launcher
-import tbm_monitor
-import server_com
-import sgw_com
+from tbm import tbm_monitor, server_com, sgw_com, sgw_responder
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_tbm_dns_responder_matches_sample_without_standalone(self):
+        resolver = sgw_responder.SgwDNSResolver("10.187.104.92", Mock())
+        query = DNSRecord.question(sgw_responder.HOSTNAME, "A")
+        query.header.id = 0x9359
+        with patch.dict(sys.modules, {"sgw_network_test": None}):
+            response = DNSRecord.parse(resolver.resolve(query, None).pack())
+        self.assertEqual(response.header.id, 0x9359)
+        self.assertEqual(response.header.bitmap, 0x8180)
+        self.assertEqual(str(response.rr[0].rdata), "10.187.104.92")
+        self.assertEqual(response.rr[0].ttl, 300)
+
+    def test_tbm_dns_responder_refuses_unconfigured_host(self):
+        resolver = sgw_responder.SgwDNSResolver("10.187.104.92", Mock())
+        response = resolver.resolve(DNSRecord.question("other.example", "A"), None)
+        self.assertEqual(response.header.rcode, RCODE.REFUSED)
+        self.assertEqual(response.rr, [])
+
+    def test_tbm_dns_responder_supports_additional_records_and_ttl(self):
+        resolver = sgw_responder.SgwDNSResolver(
+            "10.187.104.92", Mock(), records={"testota.globalfota.fcagsdp.com": "10.189.126.7"}, ttl=60,
+        )
+        response = resolver.resolve(DNSRecord.question("testota.globalfota.fcagsdp.com", "A"), None)
+        self.assertEqual(str(response.rr[0].rdata), "10.189.126.7")
+        self.assertEqual(response.rr[0].ttl, 60)
+
+    def test_tbm_responder_dns_and_tcp_over_loopback(self):
+        reports = []
+        responder = sgw_responder.SgwResponder(
+            reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0,
+        )
+        with patch.dict(sys.modules, {"sgw_network_test": None}):
+            responder.start()
+            try:
+                dns_address = responder.dns_servers[0].server.server_address
+                query = DNSRecord.question(sgw_responder.HOSTNAME, "A")
+                query.header.id = 0x9359
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                    client.settimeout(3)
+                    client.sendto(query.pack(), dns_address)
+                    packet, source = client.recvfrom(4096)
+                response = DNSRecord.parse(packet)
+                self.assertEqual(source, dns_address)
+                self.assertEqual(response.header.id, 0x9359)
+                self.assertEqual(response.header.bitmap, 0x8180)
+                self.assertEqual(str(response.rr[0].rdata), "10.187.104.92")
+                self.assertEqual(response.rr[0].ttl, 300)
+
+                dns_tcp_address = responder.dns_servers[1].server.server_address
+                with socket.create_connection(dns_tcp_address, timeout=3) as client:
+                    payload = query.pack()
+                    client.sendall(len(payload).to_bytes(2, "big") + payload)
+                    with client.makefile("rb") as stream:
+                        length = int.from_bytes(stream.read(2), "big")
+                        tcp_response = DNSRecord.parse(stream.read(length))
+                self.assertEqual(tcp_response.header.id, 0x9359)
+                self.assertEqual(str(tcp_response.rr[0].rdata), "10.187.104.92")
+
+                with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
+                    client.settimeout(3)
+                    client.sendall(b"\x16\x03\x03\x00\x01\x01")
+                    self.assertEqual(client.recv(1), b"")
+                self.assertTrue(any("TCP 3-way handshake complete" in entry for entry in reports))
+                self.assertTrue(any("TLS ClientHello" in entry for entry in reports))
+            finally:
+                responder.stop()
+        self.assertFalse(responder.dns_servers)
+        self.assertEqual(responder.listener.fileno(), -1)
+
+    def test_tbm_responder_closes_listener_if_dns_bind_fails(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            responder = sgw_responder.SgwResponder(
+                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+                dns_port=occupied.getsockname()[1], tcp_port=0,
+            )
+            with self.assertRaises(OSError):
+                responder.start()
+        self.assertEqual(responder.listener.fileno(), -1)
+        self.assertFalse(responder.dns_servers)
+
+    def test_tbm_responder_does_not_overwrite_existing_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "capture.pcap"
+            capture.write_bytes(b"existing")
+            responder = sgw_responder.SgwResponder(
+                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+                dns_port=0, tcp_port=0, capture=capture,
+            )
+            with patch.object(sgw_responder.shutil, "which", return_value="tcpdump"), \
+                    patch.object(sgw_responder.subprocess, "Popen") as launch, \
+                    self.assertRaises(FileExistsError):
+                responder.start()
+            launch.assert_not_called()
+            self.assertEqual(capture.read_bytes(), b"existing")
+            self.assertEqual(responder.listener.fileno(), -1)
+
+    def test_tbm_responder_manages_capture_process(self):
+        done = threading.Event()
+        process = Mock()
+        process.poll.side_effect = lambda: 0 if done.is_set() else None
+        process.terminate.side_effect = done.set
+
+        def wait(timeout=None):
+            if not done.wait(timeout):
+                raise subprocess.TimeoutExpired("tcpdump", timeout)
+            return 0
+
+        process.wait.side_effect = wait
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "capture.pcap"
+            responder = sgw_responder.SgwResponder(
+                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+                dns_port=0, tcp_port=0, interface="eth-test", capture=capture,
+            )
+            with patch.object(sgw_responder.shutil, "which", return_value="tcpdump"), \
+                    patch.object(sgw_responder.subprocess, "Popen", return_value=process) as launch:
+                responder.start()
+                try:
+                    command = launch.call_args.args[0]
+                    self.assertEqual(command[0:3], ["tcpdump", "-i", "eth-test"])
+                    self.assertIn("host 127.0.0.1", command[-1])
+                    self.assertTrue(capture.exists())
+                finally:
+                    responder.stop()
+            process.terminate.assert_called_once()
+            self.assertIsNone(responder.capture_worker)
+
+    def test_tbm_reports_unexpected_capture_exit(self):
+        reports = []
+        stopped = threading.Event()
+        process = Mock()
+        process.wait.return_value = 7
+        responder = sgw_responder.SgwResponder(reports.append)
+        responder._watch_capture(process)
+        self.assertIn("ERROR SGW network capture stopped unexpectedly with code 7", reports)
+        responder.stop_event = stopped
+        stopped.set()
+        reports.clear()
+        responder._watch_capture(process)
+        self.assertFalse(reports)
+
+    def test_tbm_responder_runs_probes_only_when_requested(self):
+        responder = sgw_responder.SgwResponder(
+            Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", dns_port=0, tcp_port=0, probe=True,
+        )
+        with patch.object(responder, "_probe_port") as probe:
+            responder.start()
+            try:
+                responder.probe_worker.join(timeout=3)
+                self.assertEqual([call.args[0] for call in probe.call_args_list], [13400, 2100, 443])
+            finally:
+                responder.stop()
+
+    def test_tbm_probe_binds_configured_source_address(self):
+        reports = []
+        responder = sgw_responder.SgwResponder(reports.append, dns_ip="192.168.4.35")
+        with patch.object(sgw_responder.socket, "create_connection") as connection:
+            responder._probe_port(13400)
+        connection.assert_called_once_with(("192.168.4.112", 13400), timeout=3,
+                                           source_address=("192.168.4.35", 0))
+        self.assertIn("connected (protocol not tested)", reports[0])
+
+    def test_tbm_responder_stop_closes_active_connection(self):
+        connected = threading.Event()
+
+        def report(message):
+            if "TCP 3-way handshake complete" in message:
+                connected.set()
+
+        responder = sgw_responder.SgwResponder(
+            report, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0,
+        )
+        responder.start()
+        try:
+            with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
+                client.settimeout(3)
+                self.assertTrue(connected.wait(3))
+                responder.stop()
+                self.assertEqual(client.recv(1), b"")
+        finally:
+            responder.stop()
+
+    def test_tbm_mapping_listener_observes_data(self):
+        reports = []
+        responder = sgw_responder.SgwResponder(
+            reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+            dns_port=0, tcp_port=0, listen_mapping=True, mapping_port=0,
+        )
+        responder.start()
+        try:
+            with socket.create_connection(responder.mapping_listener.getsockname(), timeout=3) as client:
+                client.settimeout(3)
+                client.sendall(b"hello")
+                self.assertEqual(client.recv(1), b"")
+            self.assertTrue(any("Mapping peer sent 5 bytes" in entry for entry in reports))
+        finally:
+            responder.stop()
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is required for loopback TLS")
+    def test_tbm_responder_accepts_tls_and_observes_http(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=localhost", "-keyout", "key.pem", "-out", "cert.pem"],
+                cwd=directory, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            reports = []
+            responder = sgw_responder.SgwResponder(
+                reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+                dns_port=0, tcp_port=0, cert=str(Path(directory) / "cert.pem"),
+                key=str(Path(directory) / "key.pem"),
+            )
+            responder.start()
+            try:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                with socket.create_connection(responder.listener.getsockname(), timeout=3) as raw:
+                    with context.wrap_socket(raw, server_hostname="localhost") as client:
+                        client.sendall(b"GET /status?secret=value HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        self.assertIn(b"501 Not Implemented", client.recv(4096))
+                messages = "\n".join(reports)
+                self.assertIn("TLS established", messages)
+                self.assertIn("TLS server name (SNI): localhost", messages)
+                self.assertIn("method=GET path=/status", messages)
+                self.assertNotIn("secret=value", messages)
+            finally:
+                responder.stop()
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is required for loopback TLS")
+    def test_tbm_responder_requires_client_certificate_when_configured(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                 "-subj", "/CN=localhost", "-keyout", "key.pem", "-out", "cert.pem"],
+                cwd=directory, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            cert = str(Path(directory) / "cert.pem")
+            key = str(Path(directory) / "key.pem")
+            responder = sgw_responder.SgwResponder(
+                Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1", sgw_ip="127.0.0.1",
+                dns_port=0, tcp_port=0, cert=cert, key=key, client_ca=cert,
+            )
+            responder.start()
+            try:
+                self.assertEqual(responder.tls_context.verify_mode, ssl.CERT_REQUIRED)
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                context.check_hostname = False
+                context.verify_mode = ssl.CERT_NONE
+                context.load_cert_chain(cert, key)
+                with socket.create_connection(responder.listener.getsockname(), timeout=3) as raw:
+                    with context.wrap_socket(raw, server_hostname="localhost") as client:
+                        client.sendall(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        self.assertIn(b"501 Not Implemented", client.recv(4096))
+                no_certificate = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                no_certificate.check_hostname = False
+                no_certificate.verify_mode = ssl.CERT_NONE
+                with self.assertRaises((ssl.SSLError, OSError)):
+                    with socket.create_connection(responder.listener.getsockname(), timeout=3) as raw:
+                        with no_certificate.wrap_socket(raw, server_hostname="localhost") as client:
+                            client.sendall(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                            client.recv(4096)
+            finally:
+                responder.stop()
+
+    def test_tbm_launcher_exposes_standalone_network_options(self):
+        result = subprocess.run([sys.executable, "-B", str(Path(launcher.__file__)), "--help"],
+                                text=True, capture_output=True, check=True)
+        standalone_options = [option for action in diagnostic.parser()._actions
+                              for option in action.option_strings if option.startswith("--")]
+        for option in standalone_options:
+            with self.subTest(option=option):
+                self.assertIn(option, result.stdout)
+
+    def test_sgw_diagnostic_runs_without_tbm_package(self):
+        source = Path(diagnostic.__file__)
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / source.name
+            shutil.copyfile(source, script)
+            result = subprocess.run([sys.executable, "-I", str(script), "--help"],
+                                    cwd=directory, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--hostname", result.stdout)
+
     def test_dns_name_validation(self):
         self.assertEqual(diagnostic.dns_name("Cert.Example.COM."), "cert.example.com")
         for name in ("", "bad/name", "-bad.example", "bad..example", "bad*.example"):
@@ -59,7 +345,7 @@ class DiagnosticTests(unittest.TestCase):
                     client.settimeout(5)
                     self.assertEqual(client.recv(1), b"")
                 messages = "\n".join(call.args[0] for call in report.call_args_list)
-                self.assertIn("TCP connection established", messages)
+                self.assertIn("TCP 3-way handshake complete", messages)
                 self.assertIn("consistent with a TLS ClientHello", messages)
                 self.assertIn("no TLS response was sent", messages)
         finally:
@@ -309,57 +595,141 @@ class DiagnosticTests(unittest.TestCase):
             self.assertFalse(stop.is_set())
             launch.return_value.terminate.assert_called_once()
 
-    def test_integration_uses_sample_defaults_and_allows_overrides(self):
-        args = diagnostic.parser().parse_args(sgw_integration.network_arguments([
-            "--answer-ip", "192.168.4.35", "--dns-ttl", "60"
-        ]))
-        self.assertEqual(args.hostname, "certmanager.stage.nafta.fcagsdp.com")
-        self.assertEqual(args.answer_ip, "192.168.4.35")
-        self.assertEqual(args.dns_ttl, 60)
-        self.assertTrue(args.sample_dns_flags)
-
-    def test_integration_runs_with_monitor_stop_event(self):
+    def test_monitor_stops_connection_and_capture(self):
         stop = threading.Event()
-        monitor = SimpleNamespace(stop_event=stop, shutdown_threads=[], log=Mock())
-        with patch.object(sgw_integration.sgw_network_test, "main", return_value=0) as network:
-            worker = sgw_integration.start_network_service(monitor, [])
-            worker.join(timeout=2)
-        self.assertFalse(worker.is_alive())
-        self.assertIs(network.call_args.kwargs["stop_event"], stop)
-        self.assertEqual(monitor.shutdown_threads, [worker])
-        self.assertFalse(stop.is_set())
-
-    def test_integration_logs_reason_for_missing_root(self):
-        monitor = SimpleNamespace(stop_event=threading.Event(), shutdown_threads=[], log=Mock())
-        with patch.object(diagnostic.os, "name", "posix"), \
-                patch.object(diagnostic.os, "geteuid", return_value=1000, create=True):
-            worker = sgw_integration.start_network_service(monitor, [])
-            worker.join(timeout=2)
-        self.assertFalse(worker.is_alive())
-        monitor.log.assert_called_once()
-        self.assertIn("run as root (sudo)", monitor.log.call_args.args[1])
-        self.assertFalse(monitor.stop_event.is_set())
-
-    def test_monitor_stops_and_joins_background_service(self):
-        stop = threading.Event()
-        exited = threading.Event()
-        worker = threading.Thread(target=lambda: (stop.wait(2), exited.set()))
-        worker.start()
-        monitor = SimpleNamespace(stop_event=stop, shutdown_threads=[worker], ws=None,
-                                  log=Mock(), stop_capture=Mock())
+        websocket = Mock()
+        stop_responder = Mock()
+        monitor = SimpleNamespace(stop_event=stop, ws=websocket,
+                                  log=Mock(), stop_capture=Mock(), shutdown_callbacks=[stop_responder])
         tbm_monitor.TbmMonitor._shutdown_connection(monitor)
-        self.assertTrue(exited.is_set())
+        self.assertTrue(stop.is_set())
+        stop_responder.assert_called_once()
+        websocket.close.assert_called_once()
         monitor.stop_capture.assert_called_once()
 
-    def test_master_forwards_ethernet_arguments(self):
+    def test_master_starts_tbm_without_sgw_diagnostic(self):
         monitor = Mock()
         with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
                 patch.object(server_com, "initialize") as initialize, \
-                patch.object(sgw_integration, "start_network_service") as start:
-            launcher.main(["--mode", "ethernet", "--sgw-network", "--dns-ttl", "300"])
+                patch.dict(sys.modules, {"sgw_network_test": None}):
+            launcher.main(["--mode", "ethernet"])
         initialize.assert_called_once_with(monitor, simulate_transfer=False)
-        start.assert_called_once_with(monitor, ["--dns-ttl", "300"])
         monitor.run.assert_called_once_with(server_com.connection_loop)
+
+    def test_master_rejects_responder_options_without_enabling_it(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            launcher.main(["--endpoint-ip", "10.187.104.92"])
+        self.assertEqual(error.exception.code, 2)
+
+    def test_master_starts_independent_tbm_responder(self):
+        monitor = Mock()
+        monitor.shutdown_callbacks = []
+        responder = Mock()
+        with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
+                patch.object(server_com, "initialize"), \
+                patch.object(sgw_responder, "SgwResponder", return_value=responder) as create, \
+                patch.dict(sys.modules, {"sgw_network_test": None}):
+            result = launcher.main(["--sgw-network", "--tcp-only", "--endpoint-ip", "10.187.104.92"])
+        self.assertEqual(result, 0)
+        self.assertEqual(create.call_args.kwargs["endpoint_ip"], "10.187.104.92")
+        self.assertEqual(create.call_args.kwargs["answer_ip"], "10.187.104.92")
+        responder.start.assert_called_once()
+        self.assertEqual(monitor.shutdown_callbacks, [responder.stop])
+        responder.stop.assert_called_once()
+        monitor.run.assert_called_once_with(server_com.connection_loop)
+
+    def test_master_passes_full_sgw_network_options(self):
+        monitor = Mock()
+        monitor.shutdown_callbacks = []
+        responder = Mock()
+        with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
+                patch.object(server_com, "initialize"), \
+                patch.object(sgw_responder, "SgwResponder", return_value=responder) as create, \
+                patch.dict(sys.modules, {"sgw_network_test": None}):
+            result = launcher.main([
+                "--sgw-network", "--hostname", "cert.example.com", "--record", "ota.example.com=10.1.2.3",
+                "--dns-ttl", "0", "--cert", "server.crt", "--key", "server.key", "--client-ca", "ca.crt",
+                "--tls-port", "8443", "--listen-mapping", "--probe", "--interface", "eth1", "--capture", "lab.pcap",
+            ])
+        self.assertEqual(result, 0)
+        options = create.call_args.kwargs
+        self.assertEqual(options["hostname"], "cert.example.com")
+        self.assertEqual(options["records"], {"ota.example.com": "10.1.2.3"})
+        self.assertEqual(options["ttl"], 0)
+        self.assertEqual((options["cert"], options["key"], options["client_ca"]),
+                         ("server.crt", "server.key", "ca.crt"))
+        self.assertEqual(options["tcp_port"], 8443)
+        self.assertTrue(options["listen_mapping"])
+        self.assertTrue(options["probe"])
+        self.assertEqual((options["interface"], options["capture"]), ("eth1", "lab.pcap"))
+
+    def test_master_runs_real_dns_and_tcp_responder_independently(self):
+        monitor = Mock()
+        monitor.shutdown_callbacks = []
+        done = threading.Event()
+        process = Mock()
+        process.poll.side_effect = lambda: 0 if done.is_set() else None
+        process.terminate.side_effect = done.set
+
+        def wait(timeout=None):
+            if not done.wait(timeout):
+                raise subprocess.TimeoutExpired("tcpdump", timeout)
+            return 0
+
+        process.wait.side_effect = wait
+        responder_type = sgw_responder.SgwResponder
+        responders = []
+
+        def create_responder(report, **options):
+            options["tcp_port"] = 0
+            responder = responder_type(report, dns_port=0, **options)
+            responders.append(responder)
+            return responder
+
+        def exercise(connection_loop):
+            responder = responders[0]
+            query = DNSRecord.question(sgw_responder.HOSTNAME, "A")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                client.settimeout(3)
+                client.sendto(query.pack(), responder.dns_servers[0].server.server_address)
+                response = DNSRecord.parse(client.recvfrom(4096)[0])
+            self.assertEqual(str(response.rr[0].rdata), "127.0.0.1")
+            with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
+                client.settimeout(3)
+                client.sendall(b"\x16\x03\x03\x00\x01\x01")
+                self.assertEqual(client.recv(1), b"")
+
+        monitor.run.side_effect = exercise
+        with tempfile.TemporaryDirectory() as directory:
+            capture = str(Path(directory) / "capture.pcap")
+            with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
+                    patch.object(server_com, "initialize"), \
+                    patch.object(sgw_responder, "SgwResponder", side_effect=create_responder), \
+                    patch.object(sgw_responder.shutil, "which", return_value="tcpdump"), \
+                    patch.object(sgw_responder.subprocess, "Popen", return_value=process), \
+                    patch.dict(sys.modules, {"sgw_network_test": None}):
+                result = launcher.main(["--sgw-network", "--local-ip", "127.0.0.1", "--answer-ip", "127.0.0.1",
+                                        "--sgw-ip", "127.0.0.1", "--capture", capture])
+        self.assertEqual(result, 0)
+        self.assertEqual(responders[0].listener.fileno(), -1)
+        process.terminate.assert_called_once()
+
+    def test_master_rejects_conflicting_tls_and_tcp_only_options(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            launcher.main(["--sgw-network", "--tcp-only", "--cert", "server.crt", "--key", "server.key"])
+        self.assertEqual(error.exception.code, 2)
+
+    def test_master_does_not_run_tbm_if_responder_fails(self):
+        monitor = Mock()
+        responder = Mock()
+        responder.start.side_effect = OSError("address unavailable")
+        with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
+                patch.object(server_com, "initialize"), \
+                patch.object(sgw_responder, "SgwResponder", return_value=responder):
+            result = launcher.main(["--sgw-responder"])
+        self.assertEqual(result, 1)
+        monitor.run.assert_not_called()
+        self.assertIn("address unavailable", monitor.log.call_args.args[1])
 
     def test_master_linux_mode_simulates_transfer(self):
         monitor = Mock()

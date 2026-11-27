@@ -6,6 +6,8 @@ plain CONNECT requests from those libraries, and opens the tunnel through the co
 the logged-in Windows account (same as curl --proxy-negotiate -U :).
 """
 
+"""Bridge Windows SSPI proxy authentication to local HTTP CONNECT clients."""
+
 import base64
 import ctypes
 import os
@@ -81,6 +83,7 @@ class _SspiClient:
 
 
 def _read_response(sock):
+    """Read CONNECT headers and any declared body before parsing proxy challenges."""
     data = b""
     while b"\r\n\r\n" not in data:
         chunk = sock.recv(4096)
@@ -141,6 +144,7 @@ def open_tunnel(proxy_host, proxy_port, host, port, timeout=20):
 
 
 def _pipe(source, destination):
+    """Forward one direction of a full-duplex CONNECT tunnel until either side closes."""
     try:
         while True:
             data = source.recv(65536)
@@ -158,6 +162,7 @@ def _pipe(source, destination):
 
 
 class _TunnelHandler(socketserver.BaseRequestHandler):
+    """Accept local CONNECT requests and relay them through the authenticated proxy."""
     def handle(self):
         client = self.request
         data = b""

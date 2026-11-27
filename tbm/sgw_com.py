@@ -1,4 +1,4 @@
-"""SGW Ethernet connectivity and firmware transfer."""
+"""SGW DoIP reachability checks and the separate HTTP firmware-upload path."""
 
 import os
 import socket
@@ -7,7 +7,7 @@ import time
 
 import requests
 
-from tbm_monitor import SGW_MAC
+from .tbm_monitor import SGW_MAC
 
 
 SGW_IP = "192.168.4.112"
@@ -21,6 +21,7 @@ FILE_TRANSFER_TIMEOUT = 180
 
 
 def check_doip_connection(ip_address=SGW_IP):
+    """Check TCP/13400 and request DoIP vehicle identification; do not program the ECU."""
     try:
         from doipclient import DoIPClient
         from doipclient.messages import VehicleIdentificationRequest
@@ -28,7 +29,8 @@ def check_doip_connection(ip_address=SGW_IP):
         raise RuntimeError("DoIP check requires the doipclient package") from exc
 
     try:
-        with socket.create_connection((ip_address, DOIP_PORT), timeout=ETHERNET_CONNECT_TIMEOUT):
+        # TCP connect verifies the port; the kernel performs the SYN/SYN-ACK/ACK exchange.
+        with socket.create_connection((ip_address, DOIP_PORT), timeout=ETHERNET_CONNECT_TIMEOUT):  # TCP reachability only; no programming request.
             print(f"DoIP TCP connection established: {ip_address}:{DOIP_PORT}")
         tcp_connected = True
     except OSError as exc:
@@ -37,7 +39,8 @@ def check_doip_connection(ip_address=SGW_IP):
 
     try:
         payload = VehicleIdentificationRequest().pack()
-        request = struct.pack("!BBHI", 0x02, 0xFD, 0x0001, len(payload)) + payload
+        # Identification is a UDP DoIP control request, independent of the TCP connect above.
+        request = struct.pack("!BBHI", 0x02, 0xFD, 0x0001, len(payload)) + payload  # DoIP v2 header + vehicle-identification request.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_socket:
             udp_socket.settimeout(ETHERNET_CONNECT_TIMEOUT)
             udp_socket.sendto(request, (ip_address, DOIP_PORT))
@@ -69,6 +72,7 @@ def get_neighbor_mac(ip_address):
 
 
 def check_sgw_connection(ws=None):
+    """Wait for the HTTP upload port and verify its neighbor MAC matches the configured SGW."""
     expected_mac = SGW_MAC.lower()
     print(f"\nChecking Ethernet connection to SGW {SGW_IP}:{SGW_UPLOAD_PORT} ({expected_mac})...")
     deadline = time.monotonic() + ETHERNET_RETRY_TIMEOUT
@@ -82,7 +86,7 @@ def check_sgw_connection(ws=None):
         try:
             with socket.create_connection(
                 (SGW_IP, SGW_UPLOAD_PORT),
-                timeout=min(ETHERNET_CONNECT_TIMEOUT, remaining),
+                timeout=min(ETHERNET_CONNECT_TIMEOUT, remaining),  # Bound each attempt by the overall retry deadline.
             ):
                 actual_mac = get_neighbor_mac(SGW_IP)
                 if actual_mac != expected_mac:
@@ -105,6 +109,7 @@ def check_sgw_connection(ws=None):
 
 
 def transfer_firmware_to_sgw(filepath, ws=None):
+    """POST a verified image to the SGW's HTTP receiver; this is not DoIP flashing."""
     filepath = os.path.abspath(filepath)
     if not os.path.isfile(filepath):
         raise FileNotFoundError(f"Firmware file not found: {filepath}")
