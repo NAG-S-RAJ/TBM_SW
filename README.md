@@ -51,6 +51,23 @@ network service is a test responder, not a recursive DNS server or an FMA API.
 DoIP routing activation and ECU mapping are not implemented. The Ethernet TBM's
 existing firmware upload still requires a compatible receiver at port 8001.
 
+To observe the TCP handshake while retaining the sample DNS answer, first ensure
+`10.187.104.92` is not used by another device and that the network is isolated.
+Temporarily assign it to the Pi, then start the TCP-only listener:
+
+```sh
+sudo ip addr add 10.187.104.92/32 dev eth0
+sudo .venv/bin/python run.py --sgw-network --tcp-only --endpoint-ip 10.187.104.92
+```
+
+This accepts TCP on port 443 and reports data consistent with a TLS ClientHello,
+then closes the connection without completing TLS or responding to HTTP. After
+the test, remove the address only if it was added for this test:
+
+```sh
+sudo ip addr del 10.187.104.92/32 dev eth0
+```
+
 The standalone SGW diagnostic remains available through the master launcher:
 
 ```sh

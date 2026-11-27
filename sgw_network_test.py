@@ -100,6 +100,30 @@ def create_listener(address, listen_port):
         raise
 
 
+def handle_tcp_observation(connection, peer, expected_ip):
+    with connection:
+        if peer[0] != expected_ip:
+            log(f"TCP observation rejected unexpected peer {peer[0]}")
+            return
+        log(f"TCP connection established from {peer[0]}:{peer[1]}; TLS is not enabled")
+        connection.settimeout(10)
+        try:
+            data = b""
+            while len(data) < 6:
+                chunk = connection.recv(6 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            if len(data) >= 6 and data[0] == 0x16 and data[5] == 0x01:
+                log("Received data consistent with a TLS ClientHello; no TLS response was sent")
+            elif data:
+                log(f"TCP application data received ({len(data)} bytes inspected); no response was sent")
+            else:
+                log("TCP peer closed without sending application data")
+        except OSError as exc:
+            log(f"TCP observation ended: {exc}")
+
+
 def handle_tls(connection, context, peer, expected_ip):
     if peer[0] != expected_ip:
         log(f"TLS rejected unexpected peer {peer[0]}")
@@ -203,6 +227,10 @@ def parser(raise_errors=False):
     command.add_argument("--key", help="PEM server private key")
     command.add_argument("--client-ca", help="PEM CA bundle; require and verify a client certificate")
     command.add_argument("--tls-port", type=port, default=443)
+    command.add_argument("--endpoint-ip", type=ipv4,
+                         help="local address for TCP or TLS listener (default: local IP)")
+    command.add_argument("--tcp-only", action="store_true",
+                         help="observe TCP and TLS ClientHello without completing TLS")
     command.add_argument("--listen-mapping", action="store_true",
                          help="accept incoming TCP on port 2100 without implementing the protocol")
     command.add_argument("--probe", action="store_true",
@@ -223,6 +251,8 @@ def main(argv=None, stop_event=None):
         command.error("--cert and --key must be provided together")
     if args.client_ca and not args.cert:
         command.error("--client-ca requires --cert and --key")
+    if args.tcp_only and args.cert:
+        command.error("--tcp-only cannot be combined with --cert or --key")
     if os.name != "posix" or not hasattr(os, "geteuid"):
         command.error("this tool requires Linux with dnsmasq and tcpdump")
     if os.geteuid() != 0:
@@ -239,8 +269,16 @@ def main(argv=None, stop_event=None):
     listeners = []
     dns_servers = []
     stop = stop_event if stop_event is not None else threading.Event()
+    endpoint_ip = args.endpoint_ip or args.local_ip
     try:
-        if args.cert:
+        if args.tcp_only:
+            listener = create_listener(endpoint_ip, args.tls_port)
+            listeners.append(listener)
+            threading.Thread(target=serve, args=(listener, lambda connection, peer:
+                             handle_tcp_observation(connection, peer, args.sgw_ip), stop),
+                             daemon=True).start()
+            log(f"TCP-only listener ready on {endpoint_ip}:{args.tls_port}; TLS will not complete")
+        elif args.cert:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(args.cert, args.key)
             if args.client_ca:
@@ -249,12 +287,12 @@ def main(argv=None, stop_event=None):
             context.set_alpn_protocols(["http/1.1"])
             context.set_servername_callback(lambda connection, name, ssl_context:
                                             log(f"TLS server name (SNI): {name or 'none'}"))
-            listener = create_listener(args.local_ip, args.tls_port)
+            listener = create_listener(endpoint_ip, args.tls_port)
             listeners.append(listener)
             threading.Thread(target=serve, args=(listener, lambda connection, peer:
                              handle_tls(connection, context, peer, args.sgw_ip), stop),
                              daemon=True).start()
-            log(f"TLS listener ready on {args.local_ip}:{args.tls_port}")
+            log(f"TLS listener ready on {endpoint_ip}:{args.tls_port}")
         else:
             log("No TLS listener: provide --cert and --key to accept TLS")
 

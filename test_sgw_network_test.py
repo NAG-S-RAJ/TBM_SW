@@ -44,6 +44,105 @@ class DiagnosticTests(unittest.TestCase):
         finally:
             listener.close()
 
+    def test_tcp_only_detects_fragmented_client_hello(self):
+        listener = diagnostic.create_listener("127.0.0.1", 0)
+        stop = threading.Event()
+        worker = threading.Thread(target=diagnostic.serve, args=(
+            listener, lambda connection, peer: diagnostic.handle_tcp_observation(
+                connection, peer, "127.0.0.1"), stop))
+        worker.start()
+        try:
+            with patch.object(diagnostic, "log") as report:
+                with socket.create_connection(listener.getsockname(), timeout=5) as client:
+                    client.sendall(b"\x16\x03")
+                    client.sendall(b"\x03\x00\x01\x01")
+                    client.settimeout(5)
+                    self.assertEqual(client.recv(1), b"")
+                messages = "\n".join(call.args[0] for call in report.call_args_list)
+                self.assertIn("TCP connection established", messages)
+                self.assertIn("consistent with a TLS ClientHello", messages)
+                self.assertIn("no TLS response was sent", messages)
+        finally:
+            stop.set()
+            listener.close()
+            worker.join(timeout=2)
+
+    def test_tcp_only_detects_real_tls_client_hello(self):
+        listener = diagnostic.create_listener("127.0.0.1", 0)
+        stop = threading.Event()
+        observed = threading.Event()
+        worker = threading.Thread(target=diagnostic.serve, args=(
+            listener, lambda connection, peer: diagnostic.handle_tcp_observation(
+                connection, peer, "127.0.0.1"), stop))
+        worker.start()
+        try:
+            incoming = ssl.MemoryBIO()
+            outgoing = ssl.MemoryBIO()
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            tls_client = context.wrap_bio(incoming, outgoing, server_hostname="cert.example.com")
+            with self.assertRaises(ssl.SSLWantReadError):
+                tls_client.do_handshake()
+
+            def record(message):
+                if "consistent with a TLS ClientHello" in message:
+                    observed.set()
+
+            with patch.object(diagnostic, "log", side_effect=record):
+                with socket.create_connection(listener.getsockname(), timeout=5) as client:
+                    client.sendall(outgoing.read())
+                    self.assertTrue(observed.wait(3))
+        finally:
+            stop.set()
+            listener.close()
+            worker.join(timeout=2)
+
+    def test_tcp_only_rejects_tls_certificate_options(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            diagnostic.main(["--hostname", "cert.example.com", "--tcp-only",
+                             "--cert", "server.crt", "--key", "server.key"])
+
+    def test_tcp_only_starts_with_integrated_dns_service(self):
+        listener = diagnostic.create_listener("127.0.0.1", 0)
+        listen_port = listener.getsockname()[1]
+        stop = threading.Event()
+        ready = threading.Event()
+        observed = threading.Event()
+        result = []
+
+        def record(message):
+            if "TCP-only listener ready" in message:
+                ready.set()
+            if "consistent with a TLS ClientHello" in message:
+                observed.set()
+
+        with tempfile.TemporaryDirectory() as directory:
+            capture = Path(directory) / "capture.pcap"
+            with patch.object(diagnostic.os, "name", "posix"), \
+                    patch.object(diagnostic.os, "geteuid", return_value=0, create=True), \
+                    patch.object(diagnostic.shutil, "which", return_value="available"), \
+                    patch.object(diagnostic.subprocess, "Popen") as launch, \
+                    patch("dnslib.server.DNSServer"), \
+                    patch.object(diagnostic, "create_listener", return_value=listener) as create, \
+                    patch.object(diagnostic, "log", side_effect=record):
+                launch.return_value.poll.return_value = None
+                arguments = ["--hostname", "cert.example.com", "--sample-dns-flags",
+                             "--tcp-only", "--endpoint-ip", "127.0.0.1", "--sgw-ip", "127.0.0.1",
+                             "--tls-port", str(listen_port), "--capture", str(capture)]
+                worker = threading.Thread(target=lambda: result.append(diagnostic.main(arguments, stop)))
+                worker.start()
+                try:
+                    self.assertTrue(ready.wait(3))
+                    with socket.create_connection(("127.0.0.1", listen_port), timeout=3) as client:
+                        client.sendall(b"\x16\x03\x03\x00\x01\x01")
+                        self.assertTrue(observed.wait(3))
+                finally:
+                    stop.set()
+                    worker.join(timeout=5)
+                    listener.close()
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(result, [0])
+                create.assert_called_once_with("127.0.0.1", listen_port)
+
     def test_doip_check_against_loopback_gateway(self):
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.bind(("127.0.0.1", 0))
