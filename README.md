@@ -16,22 +16,55 @@ modules, organized by responsibility:
 
 Server code remains in `FOTA_Server/FOTA_Server_v2.0`.
 
-Create an environment and install the TBM dependencies:
+## Raspberry Pi Setup
+
+Run the following commands from the `TBM_SW` directory on the Pi. Create an
+environment and install the TBM dependencies:
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 ```
 
-From this directory, run the Ethernet TBM:
+Install `tcpdump` for Ethernet capture. `python3-tk` is needed for the monitor
+window when using a desktop; without a display or Tkinter the monitor uses the
+terminal. The Pi also needs network access to the configured FOTA server and a
+wired connection to the SGW.
+
+## Run The TBM
+
+Start the Ethernet TBM without the optional DNS/TCP responder:
 
 ```sh
-python3 run.py
+.venv/bin/python run.py
 ```
+
+The monitor starts packet capture and connects to the server. An unregistered
+device must be approved from the dashboard before it appears as connected and
+can receive campaigns. Stop using the monitor's Stop action or `Ctrl+C` in
+terminal mode; choose a name to save the capture and log, or enter `-` to
+discard them. Packet capture may require elevated privileges; the integrated
+responder commands below run the TBM with `sudo` and can create root-owned
+output files.
 
 `--mode linux` and `--mode windows` use the same TBM in simulation mode and
 skip firmware transfer. `--simulate-transfer` also skips transfer in Ethernet
 mode; progress and completion in simulation do not confirm an ECU update.
+
+On Windows, create/install the environment with `py -m venv .venv` and
+`.venv\Scripts\python.exe -m pip install -r requirements.txt`, then run:
+
+```powershell
+.\.venv\Scripts\python.exe run.py --mode windows
+```
+
+Windows packet capture requires Wireshark/Npcap with `dumpcap` and `tshark`.
+`WIRESHARK_DIR` can point to the Wireshark installation directory. The monitor
+uses `CAPTURE_INTERFACE` and `SGW_MAC` environment variables when they are set;
+their defaults are `eth0` on Linux or `Ethernet` on Windows, and
+`ec:fa:03:00:cb:11` respectively.
+
+## TBM DNS And TCP Responder
 
 For the TBM's own SGW DNS response and TCP handshake, use an isolated,
 authorized test network. Confirm `192.168.4.35` is assigned to `eth0` and
@@ -66,12 +99,17 @@ To accept TLS, provide `--cert` and `--key` for a server certificate trusted by
 the SGW. `--client-ca` additionally requires and verifies a client certificate.
 The TLS observer records the HTTP method and path and responds with HTTP 501;
 it is not an FMA API. Do not combine certificate options with `--tcp-only`.
+The responder only answers the configured hostnames; although its sample DNS
+flags advertise recursion, it does not resolve other names recursively. DNS
+answers do not configure a route to the returned address.
 
 After the test, remove the address only if it was added for this test:
 
 ```sh
 sudo ip addr del 10.187.104.92/32 dev eth0
 ```
+
+## Standalone SGW Diagnostic
 
 The SGW diagnostic is independent of the TBM and uses a separate dependency
 file. Install its Python dependency when using `--sample-dns-flags`:
@@ -134,5 +172,7 @@ This only checks TCP connectivity and performs a UDP identification request;
 it does not activate routing, send UDS commands, or transfer firmware. A lack of
 identification response does not by itself prove the TCP DoIP service is absent.
 
+## Tests
+
 Install both dependency files to run the combined tests, then run
-`python3 -m unittest test_sgw_network_test -v`.
+`.venv/bin/python -m unittest test_sgw_network_test -v`.
