@@ -222,17 +222,27 @@ class SgwResponder:
                         self._observe_http(active)
                     return
                 self.report(f"TCP 3-way handshake complete with {peer[0]}:{peer[1]}; TLS is not enabled")
+                connection.settimeout(1)
                 data = b""
-                while len(data) < 6:
-                    chunk = connection.recv(6 - len(data))
+                reported = False
+                while not self.stop_event.is_set():
+                    try:
+                        chunk = connection.recv(4096)
+                    except socket.timeout:
+                        continue
                     if not chunk:
                         break
-                    data += chunk
-                if len(data) >= 6 and data[0] == 0x16 and data[5] == 0x01:
-                    self.report("Received data consistent with a TLS ClientHello; no TLS response was sent")
-                elif data:
+                    if not reported:
+                        data += chunk[:6 - len(data)]
+                        if len(data) >= 6:
+                            if data[0] == 0x16 and data[5] == 0x01:
+                                self.report("Received data consistent with a TLS ClientHello; no TLS response was sent")
+                            else:
+                                self.report(f"TCP application data received ({len(data)} bytes inspected); no response was sent")
+                            reported = True
+                if data and not reported:
                     self.report(f"TCP application data received ({len(data)} bytes inspected); no response was sent")
-                else:
+                elif not data and not self.stop_event.is_set():
                     self.report("TCP peer closed without sending application data")
         except OSError as exc:
             if not self.stop_event.is_set():

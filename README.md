@@ -79,7 +79,8 @@ sudo .venv/bin/python run.py --sgw-responder
 The TBM responds to `certmanager.stage.nafta.fcagsdp.com` with `10.187.104.92`,
 TTL 300, and the sample DNS flags. It listens on `10.187.104.92:443`; Linux
 performs the TCP handshake. Without a certificate the responder observes incoming
-data but does not complete TLS. It also starts a separate `tcpdump` capture with
+data but does not complete TLS. It keeps the connection open until the peer
+disconnects or the responder stops. It also starts a separate `tcpdump` capture with
 a timestamped filename; the TBM monitor keeps its own capture and logs.
 Stopping the TBM stops the responder and both captures.
 The previous spelling `--sgw-network` is also accepted, as are `--local-ip`,

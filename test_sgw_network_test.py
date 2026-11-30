@@ -102,6 +102,7 @@ class DiagnosticTests(unittest.TestCase):
                 with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
                     client.settimeout(3)
                     client.sendall(b"\x16\x03\x03\x00\x01\x01")
+                    client.shutdown(socket.SHUT_WR)
                     self.assertEqual(client.recv(1), b"")
                 self.assertTrue(any("TCP 3-way handshake complete" in entry for entry in reports))
                 self.assertTrue(any("TLS ClientHello" in entry for entry in reports))
@@ -109,6 +110,31 @@ class DiagnosticTests(unittest.TestCase):
                 responder.stop()
         self.assertFalse(responder.dns_servers)
         self.assertEqual(responder.listener.fileno(), -1)
+
+    def test_tbm_tcp_only_keeps_connection_open_after_real_client_hello(self):
+        reports = []
+        responder = sgw_responder.SgwResponder(
+            reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0,
+        )
+        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls_client = context.wrap_bio(incoming, outgoing, server_hostname="cert.example.com")
+        with self.assertRaises(ssl.SSLWantReadError):
+            tls_client.do_handshake()
+        responder.start()
+        try:
+            with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
+                client.sendall(outgoing.read())
+                client.settimeout(1.5)
+                with self.assertRaises(socket.timeout):
+                    client.recv(1)
+                client.settimeout(3)
+                client.shutdown(socket.SHUT_WR)
+                self.assertEqual(client.recv(1), b"")
+            self.assertTrue(any("consistent with a TLS ClientHello" in entry for entry in reports))
+        finally:
+            responder.stop()
 
     def test_tbm_responder_closes_listener_if_dns_bind_fails(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
