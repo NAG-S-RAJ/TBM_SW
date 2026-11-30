@@ -66,15 +66,71 @@ their defaults are `eth0` on Linux or `Ethernet` on Windows, and
 
 ## TBM DNS And TCP Responder
 
-For the TBM's own SGW DNS response and TCP handshake, use an isolated,
-authorized test network. Confirm `192.168.4.35` is assigned to `eth0` and
-`10.187.104.92` is not used by another device. Temporarily add the latter
-address, then start the TBM with its responder:
+Use an isolated, authorized test network. The examples below assume the Pi's
+SGW-facing interface is `eth0`, the SGW is `192.168.4.112` with MAC
+`ec:fa:03:00:cb:11`, and the Pi's DNS address is `192.168.4.35` on a `/24`
+network. Confirm these values and the network prefix for your lab before making
+changes; the commands do not configure the SGW itself.
 
-```sh
-sudo ip addr add 10.187.104.92/32 dev eth0
-sudo .venv/bin/python run.py --sgw-responder
-```
+1. Check the Pi's addresses, SGW route, and existing neighbor entry:
+
+	```sh
+	ip -br addr show dev eth0
+	ip route get 192.168.4.112
+	ip neigh show 192.168.4.112 dev eth0
+	```
+
+2. Confirm both Pi addresses are unused by other devices. If they are not
+	already assigned to the Pi, add them temporarily. Use the correct prefix for
+	your lab in place of `/24` if needed:
+
+	```sh
+	sudo ip addr add 192.168.4.35/24 dev eth0
+	sudo ip addr add 10.187.104.92/32 dev eth0
+	```
+
+	Run only the commands for addresses that are missing. The SGW must use
+	`192.168.4.35` as its DNS server and have a route to `10.187.104.92` via
+	the Pi; DNS answers alone do not set up routing.
+
+3. If a static ARP entry is needed and no entry already exists, first confirm
+	the SGW is directly reachable on `eth0` and its MAC is correct, then add it:
+
+	```sh
+	sudo ip neigh add 192.168.4.112 lladdr ec:fa:03:00:cb:11 nud permanent dev eth0
+	ip neigh show 192.168.4.112 dev eth0
+	```
+
+	This only maps the SGW IP to its MAC on the Pi; it does not assign an IP
+	to the SGW or change DNS ports. If an entry already exists, inspect it rather
+	than overwriting it. The Pi addresses and neighbor entry are temporary and
+	may need to be restored after reboot or network reconfiguration.
+
+4. Stop any previous responder using the same addresses and ports, then start
+	the integrated responder:
+
+	```sh
+	sudo .venv/bin/python run.py --sgw-responder
+	```
+
+	Check for `DNS responder ready` and `TCP-only listener ready`. If a port is
+	already in use, inspect its owner with `sudo ss -ltnup` before stopping it.
+
+The default addresses and ports are:
+
+| Traffic | Direction | Source | Destination |
+| --- | --- | --- | --- |
+| DNS query | SGW to Pi | `192.168.4.112`, SGW-selected UDP/TCP port | `192.168.4.35:53` UDP/TCP |
+| DNS reply | Pi to SGW | `192.168.4.35:53` UDP/TCP | SGW query source IP and port |
+| TCP/TLS | SGW to Pi | `192.168.4.112`, SGW-selected TCP port | `10.187.104.92:443` TCP |
+| Mapping observation, optional | SGW to Pi | SGW-selected TCP port | `192.168.4.35:2100` TCP |
+| DoIP check, optional | Pi to SGW | Pi-selected TCP/UDP port | `192.168.4.112:13400` TCP/UDP |
+| Firmware upload | Pi to SGW | Pi-selected TCP port | `192.168.4.112:8001` TCP |
+
+In the observed capture the SGW used UDP source port `127` for DNS, so the
+reply went from port `53` to port `127`; the responder replies to the actual
+query source port rather than forcing `127`. Optional probes target SGW TCP
+ports `13400`, `2100`, and `443`.
 
 The TBM responds to `certmanager.stage.nafta.fcagsdp.com` with `10.187.104.92`,
 TTL 300, and the sample DNS flags. It listens on `10.187.104.92:443`; Linux
@@ -104,10 +160,13 @@ The responder only answers the configured hostnames; although its sample DNS
 flags advertise recursion, it does not resolve other names recursively. DNS
 answers do not configure a route to the returned address.
 
-After the test, remove the address only if it was added for this test:
+After the test, stop the TBM and remove only the temporary entries you added
+for this test:
 
 ```sh
+sudo ip neigh del 192.168.4.112 dev eth0
 sudo ip addr del 10.187.104.92/32 dev eth0
+sudo ip addr del 192.168.4.35/24 dev eth0
 ```
 
 ## Standalone SGW Diagnostic

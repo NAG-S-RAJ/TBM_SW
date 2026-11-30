@@ -125,7 +125,7 @@ def heartbeat(ws):
 
             break
 
-        time.sleep(10)  # Server heartbeat cadence.
+        time.sleep(20)  # Server heartbeat cadence.
 
 
 # ============================================================
