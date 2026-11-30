@@ -7,6 +7,7 @@ import json
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,10 +25,22 @@ from doipclient.messages import VehicleIdentificationRequest, VehicleIdentificat
 
 import sgw_network_test as diagnostic
 import run as launcher
-from tbm import tbm_monitor, server_com, sgw_com, sgw_responder
+from tbm import tbm_monitor, server_com, sgw_com, sgw_decoder, sgw_responder
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_monitor_identifies_tls_client_hello_header(self):
+        payload = b"\x16\x03\x03\x00\x04\x01\x00\x00\x00"
+        self.assertEqual(sgw_decoder.decode_application(payload, 48909, 443, "TCP"),
+                         "TLS ClientHello (record header observed)")
+        tcp_header = struct.pack("!HHIIHHHH", 48909, 443, 0, 0, 0x5018, 0, 0, 0)
+        self.assertEqual(sgw_decoder.decode_transport(6, tcp_header + payload)[3],
+                         "TLS ClientHello (record header observed)")
+        self.assertEqual(sgw_decoder.decode_application(payload[:5], 48909, 443, "TCP"), "HTTPS")
+        self.assertEqual(sgw_decoder.decode_application(payload, 48909, 443, "UDP"), "HTTPS")
+        self.assertEqual(sgw_decoder.decode_application(b"\x16\x03\x03\x00\x04\x02", 443, 48909, "TCP"),
+                         "HTTPS")
+
     def test_tbm_dns_responder_matches_sample_without_standalone(self):
         resolver = sgw_responder.SgwDNSResolver("10.187.104.92", Mock())
         query = DNSRecord.question(sgw_responder.HOSTNAME, "A")

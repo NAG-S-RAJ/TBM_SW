@@ -183,6 +183,10 @@ def decode_application(payload, source_port, destination_port, transport):
     ports = (source_port, destination_port)
     if not payload:
         return ""
+    if (transport == "TCP" and len(payload) >= 6 and payload[0] == 0x16
+            and payload[1] == 0x03 and payload[2] <= 0x04
+            and int.from_bytes(payload[3:5], "big") >= 4 and payload[5] == 0x01):
+        return "TLS ClientHello (record header observed)"
     if DOIP_PORT in ports:
         return decode_doip(payload)
     if transport == "UDP":
