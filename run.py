@@ -79,7 +79,7 @@ def main(argv=None):
     parser.add_argument("--cert", help="PEM server certificate including any required chain")
     parser.add_argument("--key", help="PEM server private key")
     parser.add_argument("--client-ca", help="PEM CA bundle; require and verify a client certificate")
-    parser.add_argument("--tls-port", type=port, help="TCP/TLS listener port (default: 443)")
+    parser.add_argument("--tls-port", type=port, help="TCP/TLS listener port (default: 5000)")
     parser.add_argument("--listen-mapping", action="store_true", help="observe incoming TCP on port 2100")
     parser.add_argument("--probe", action="store_true", help="actively probe SGW TCP ports 13400, 2100 and 443")
     args = parser.parse_args(argv)
@@ -123,7 +123,7 @@ def main(argv=None):
     responder = None
     if args.sgw_responder:
         try:
-            from tbm.sgw_responder import ANSWER_IP, DNS_IP, DNS_TTL, SGW_IP, SgwResponder
+            from tbm.sgw_responder import ANSWER_IP, DNS_IP, DNS_TTL, SGW_IP, TCP_PORT, SgwResponder
 
             capture = args.capture or f"sgw-network-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.pcap"
             responder = SgwResponder(
@@ -132,7 +132,7 @@ def main(argv=None):
                 answer_ip=str(args.answer_ip or ANSWER_IP),
                 endpoint_ip=str(args.endpoint_ip or args.answer_ip or ANSWER_IP),
                 sgw_ip=str(args.sgw_ip or SGW_IP),
-                tcp_port=args.tls_port or 443,
+                tcp_port=args.tls_port if args.tls_port is not None else TCP_PORT,
                 hostname=hostname, records=records, ttl=args.dns_ttl if args.dns_ttl is not None else DNS_TTL,
                 cert=args.cert, key=args.key, client_ca=args.client_ca,
                 listen_mapping=args.listen_mapping, interface=args.interface or "eth0",

@@ -66,6 +66,17 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(str(response.rr[0].rdata), "10.189.126.7")
         self.assertEqual(response.rr[0].ttl, 60)
 
+    def test_tbm_responder_binds_default_tcp_port(self):
+        responder = sgw_responder.SgwResponder(Mock(), endpoint_ip="127.0.0.1")
+        with patch.object(sgw_responder.socket, "socket") as create_socket, \
+                patch.object(sgw_responder, "DNSServer"), \
+                patch.object(sgw_responder.threading, "Thread"):
+            responder.start()
+            try:
+                create_socket.return_value.bind.assert_called_once_with(("127.0.0.1", 5000))
+            finally:
+                responder.stop()
+
     def test_tbm_responder_dns_and_tcp_over_loopback(self):
         reports = []
         responder = sgw_responder.SgwResponder(
@@ -672,6 +683,7 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(create.call_args.kwargs["endpoint_ip"], "10.187.104.92")
         self.assertEqual(create.call_args.kwargs["answer_ip"], "10.187.104.92")
+        self.assertEqual(create.call_args.kwargs["tcp_port"], 5000)
         responder.start.assert_called_once()
         self.assertEqual(monitor.shutdown_callbacks, [responder.stop])
         responder.stop.assert_called_once()

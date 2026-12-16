@@ -122,7 +122,7 @@ The default addresses and ports are:
 | --- | --- | --- | --- |
 | DNS query | SGW to Pi | `192.168.4.112`, SGW-selected UDP/TCP port | `192.168.4.35:53` UDP/TCP |
 | DNS reply | Pi to SGW | `192.168.4.35:53` UDP/TCP | SGW query source IP and port |
-| TCP/TLS | SGW to Pi | `192.168.4.112`, SGW-selected TCP port | `10.187.104.92:443` TCP |
+| TCP/TLS | SGW to Pi | `192.168.4.112`, SGW-selected TCP port | `10.187.104.92:5000` TCP |
 | Mapping observation, optional | SGW to Pi | SGW-selected TCP port | `192.168.4.35:2100` TCP |
 | DoIP check, optional | Pi to SGW | Pi-selected TCP/UDP port | `192.168.4.112:13400` TCP/UDP |
 | Firmware upload | Pi to SGW | Pi-selected TCP port | `192.168.4.112:8001` TCP |
@@ -133,8 +133,10 @@ query source port rather than forcing `127`. Optional probes target SGW TCP
 ports `13400`, `2100`, and `443`.
 
 The TBM responds to `certmanager.stage.nafta.fcagsdp.com` with `10.187.104.92`,
-TTL 300, and the sample DNS flags. It listens on `10.187.104.92:443`; Linux
-performs the TCP handshake. Without a certificate the responder observes incoming
+TTL 300, and the sample DNS flags. It listens on `10.187.104.92:5000`; Linux
+performs the TCP handshake. The SGW must connect to port 5000; DNS does not
+change the destination port. Use `--tls-port 443` if the SGW expects port 443.
+Without a certificate the responder observes incoming
 data but does not complete TLS. It keeps the connection open until the peer
 disconnects or the responder stops. It also starts a separate `tcpdump` capture with
 a timestamped filename; the TBM monitor keeps its own capture and logs.

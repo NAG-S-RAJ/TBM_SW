@@ -16,6 +16,7 @@ DNS_IP = "192.168.4.35"
 ANSWER_IP = "10.187.104.92"
 SGW_IP = "192.168.4.112"
 DNS_TTL = 300
+TCP_PORT = 5000
 
 
 class SgwDNSResolver:
@@ -48,7 +49,7 @@ class SgwResponder:
     """Own the TBM DNS, TCP/TLS, and optional ECU-mapping listeners."""
 
     def __init__(self, report, dns_ip=DNS_IP, answer_ip=ANSWER_IP, endpoint_ip=ANSWER_IP,
-                 sgw_ip=SGW_IP, dns_port=53, tcp_port=443, hostname=HOSTNAME,
+                 sgw_ip=SGW_IP, dns_port=53, tcp_port=TCP_PORT, hostname=HOSTNAME,
                  records=None, ttl=DNS_TTL, cert=None, key=None, client_ca=None,
                  listen_mapping=False, mapping_port=2100, interface="eth0", capture=None, probe=False):
         self.report = report
