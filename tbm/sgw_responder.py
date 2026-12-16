@@ -1,9 +1,11 @@
 """TBM-owned SGW DNS and TCP test responder for an isolated lab."""
 
+import os
 import shutil
 import socket
 import ssl
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 
@@ -51,7 +53,8 @@ class SgwResponder:
     def __init__(self, report, dns_ip=DNS_IP, answer_ip=ANSWER_IP, endpoint_ip=ANSWER_IP,
                  sgw_ip=SGW_IP, dns_port=53, tcp_port=TCP_PORT, hostname=HOSTNAME,
                  records=None, ttl=DNS_TTL, cert=None, key=None, client_ca=None,
-                 listen_mapping=False, mapping_port=2100, interface="eth0", capture=None, probe=False):
+                 listen_mapping=False, mapping_port=2100, interface="eth0", capture=None, probe=False,
+                 receive_dir=None):
         self.report = report
         self.dns_ip = dns_ip
         self.answer_ip = answer_ip
@@ -70,6 +73,7 @@ class SgwResponder:
         self.interface = interface
         self.capture = Path(capture) if capture is not None else None
         self.probe = probe
+        self.receive_dir = Path(receive_dir) if receive_dir is not None else Path.home() / "Downloads"
         self.capture_process = None
         self.capture_worker = None
         self.probe_worker = None
@@ -81,6 +85,7 @@ class SgwResponder:
         self.mapping_listener = None
         self.mapping_worker = None
         self.connections = set()
+        self.handlers = set()
         self.lock = threading.Lock()
 
     def start(self):
@@ -152,7 +157,8 @@ class SgwResponder:
         if self.tls_context:
             self.report(f"TLS listener ready on {self.endpoint_ip}:{self.tcp_port}")
         else:
-            self.report(f"TCP-only listener ready on {self.endpoint_ip}:{self.tcp_port}; TLS will not complete")
+            self.report(f"TCP file receiver ready on {self.endpoint_ip}:{self.tcp_port}; "
+                        f"saving to {self.receive_dir}")
         if self.mapping_listener:
             self.report(f"Mapping observation listener ready on {self.dns_ip}:{self.mapping_port}")
         if self.capture is not None:
@@ -197,7 +203,17 @@ class SgwResponder:
                     connection.close()
                     break
                 self.connections.add(connection)
-            threading.Thread(target=handler, args=(connection, peer), daemon=True).start()
+                worker = threading.Thread(target=self._handle_connection,
+                                          args=(handler, connection, peer), daemon=True)
+                self.handlers.add(worker)
+                worker.start()
+
+    def _handle_connection(self, handler, connection, peer):
+        try:
+            handler(connection, peer)
+        finally:
+            with self.lock:
+                self.handlers.discard(threading.current_thread())
 
     def _observe(self, connection, peer):
         active = connection
@@ -222,37 +238,59 @@ class SgwResponder:
                                     f"cipher={active.cipher()[0]}, ALPN={active.selected_alpn_protocol()}")
                         self._observe_http(active)
                     return
-                self.report(f"TCP 3-way handshake complete with {peer[0]}:{peer[1]}; TLS is not enabled")
-                connection.settimeout(1)
-                data = b""
-                reported = False
-                while not self.stop_event.is_set():
-                    try:
-                        chunk = connection.recv(4096)
-                    except socket.timeout:
-                        continue
-                    if not chunk:
-                        break
-                    if not reported:
-                        data += chunk[:6 - len(data)]
-                        if len(data) >= 6:
-                            if data[0] == 0x16 and data[5] == 0x01:
-                                self.report("Received data consistent with a TLS ClientHello; no TLS response was sent")
-                            else:
-                                self.report(f"TCP application data received ({len(data)} bytes inspected); no response was sent")
-                            reported = True
-                if data and not reported:
-                    self.report(f"TCP application data received ({len(data)} bytes inspected); no response was sent")
-                elif not data and not self.stop_event.is_set():
-                    self.report("TCP peer closed without sending application data")
+                self.report(f"TCP 3-way handshake complete with {peer[0]}:{peer[1]}; waiting for file")
+                self._receive_file(connection)
         except OSError as exc:
             if not self.stop_event.is_set():
-                label = "TLS handshake or read failed" if self.tls_context else "TCP observation ended"
+                label = "TLS handshake or read failed" if self.tls_context else "ERROR TCP file reception failed"
                 self.report(f"{label}: {exc}")
         finally:
             with self.lock:
                 self.connections.discard(connection)
                 self.connections.discard(active)
+
+    def _receive_file(self, connection):
+        connection.settimeout(1)
+        temporary_path = None
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    chunk = connection.recv(65536)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    if not self.stop_event.is_set():
+                        self.report("TCP peer closed without sending file data")
+                    return
+                self.receive_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    mode="wb", prefix="sgw-", suffix=".part", dir=self.receive_dir, delete=False
+                ) as output:
+                    temporary_path = Path(output.name)
+                    size = 0
+                    while not self.stop_event.is_set():
+                        output.write(chunk)
+                        size += len(chunk)
+                        while not self.stop_event.is_set():
+                            try:
+                                chunk = connection.recv(65536)
+                                break
+                            except socket.timeout:
+                                continue
+                        if not chunk:
+                            break
+                    if self.stop_event.is_set():
+                        return
+                final_path = temporary_path.with_suffix(".bin")
+                os.link(temporary_path, final_path)
+                self.report(f"TCP file received: {final_path} ({size} bytes); no acknowledgement sent")
+                return
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    self.report(f"ERROR removing temporary TCP file {temporary_path}: {exc}")
 
     def _observe_http(self, connection):
         request = b""
@@ -329,3 +367,9 @@ class SgwResponder:
         if self.mapping_worker is not None:
             self.mapping_worker.join(timeout=2)
             self.mapping_worker = None
+        with self.lock:
+            handlers = tuple(self.handlers)
+        for handler in handlers:
+            handler.join(timeout=2)
+            if handler.is_alive():
+                self.report("ERROR SGW connection handler did not stop")

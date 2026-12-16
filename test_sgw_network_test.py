@@ -79,9 +79,11 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_tbm_responder_dns_and_tcp_over_loopback(self):
         reports = []
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
         responder = sgw_responder.SgwResponder(
             reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
-            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0,
+            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
         )
         with patch.dict(sys.modules, {"sgw_network_test": None}):
             responder.start()
@@ -112,40 +114,116 @@ class DiagnosticTests(unittest.TestCase):
 
                 with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
                     client.settimeout(3)
-                    client.sendall(b"\x16\x03\x03\x00\x01\x01")
+                    client.sendall(b"firmware data")
                     client.shutdown(socket.SHUT_WR)
                     self.assertEqual(client.recv(1), b"")
                 self.assertTrue(any("TCP 3-way handshake complete" in entry for entry in reports))
-                self.assertTrue(any("TLS ClientHello" in entry for entry in reports))
+                self.assertTrue(any("TCP file received" in entry for entry in reports))
+                files = list(Path(directory.name).glob("*.bin"))
+                self.assertEqual(len(files), 1)
+                self.assertEqual(files[0].read_bytes(), b"firmware data")
             finally:
                 responder.stop()
         self.assertFalse(responder.dns_servers)
         self.assertEqual(responder.listener.fileno(), -1)
 
-    def test_tbm_tcp_only_keeps_connection_open_after_real_client_hello(self):
+    def test_tbm_tcp_receiver_waits_and_preserves_binary_across_timeouts(self):
         reports = []
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
         responder = sgw_responder.SgwResponder(
             reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
-            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0,
+            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
         )
-        incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        tls_client = context.wrap_bio(incoming, outgoing, server_hostname="cert.example.com")
-        with self.assertRaises(ssl.SSLWantReadError):
-            tls_client.do_handshake()
         responder.start()
         try:
             with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
-                client.sendall(outgoing.read())
+                client.sendall(b"\x00\xfffirst")
                 client.settimeout(1.5)
                 with self.assertRaises(socket.timeout):
                     client.recv(1)
+                self.assertFalse(list(Path(directory.name).glob("*.bin")))
+                client.sendall(b"\x00last")
                 client.settimeout(3)
                 client.shutdown(socket.SHUT_WR)
                 self.assertEqual(client.recv(1), b"")
-            self.assertTrue(any("consistent with a TLS ClientHello" in entry for entry in reports))
+            files = list(Path(directory.name).glob("*.bin"))
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].read_bytes(), b"\x00\xfffirst\x00last")
+            self.assertFalse(list(Path(directory.name).glob("*.part")))
+            self.assertTrue(any("no acknowledgement sent" in entry for entry in reports))
         finally:
             responder.stop()
+
+    def test_tbm_tcp_receiver_discards_incomplete_file_on_stop(self):
+        writing = threading.Event()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        responder = sgw_responder.SgwResponder(
+            Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
+        )
+        original = sgw_responder.tempfile.NamedTemporaryFile
+
+        def create_file(*args, **kwargs):
+            output = original(*args, **kwargs)
+            writing.set()
+            return output
+
+        with patch.object(sgw_responder.tempfile, "NamedTemporaryFile", side_effect=create_file):
+            responder.start()
+            try:
+                with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
+                    client.sendall(b"incomplete")
+                    self.assertTrue(writing.wait(3))
+                    responder.stop()
+                self.assertEqual(list(Path(directory.name).iterdir()), [])
+            finally:
+                responder.stop()
+
+    def test_tbm_tcp_receiver_handles_multiple_and_empty_connections(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        responder = sgw_responder.SgwResponder(
+            Mock(), dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
+        )
+        responder.start()
+        try:
+            for content in (b"first", b"second", b""):
+                with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
+                    client.settimeout(3)
+                    if content:
+                        client.sendall(content)
+                    client.shutdown(socket.SHUT_WR)
+                    self.assertEqual(client.recv(1), b"")
+            files = list(Path(directory.name).glob("*.bin"))
+            self.assertEqual(len(files), 2)
+            self.assertEqual({file.read_bytes() for file in files}, {b"first", b"second"})
+            self.assertFalse(list(Path(directory.name).glob("*.part")))
+        finally:
+            responder.stop()
+
+    def test_tbm_tcp_receiver_reports_save_failure(self):
+        reports = []
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        responder = sgw_responder.SgwResponder(
+            reports.append, dns_ip="127.0.0.1", endpoint_ip="127.0.0.1",
+            sgw_ip="127.0.0.1", dns_port=0, tcp_port=0, receive_dir=directory.name,
+        )
+        with patch.object(sgw_responder.os, "link", side_effect=OSError("save failed")):
+            responder.start()
+            try:
+                with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
+                    client.settimeout(3)
+                    client.sendall(b"data")
+                    client.shutdown(socket.SHUT_WR)
+                    self.assertEqual(client.recv(1), b"")
+                self.assertTrue(any("ERROR TCP file reception failed: save failed" in item for item in reports))
+                self.assertEqual(list(Path(directory.name).iterdir()), [])
+            finally:
+                responder.stop()
 
     def test_tbm_responder_closes_listener_if_dns_bind_fails(self):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
@@ -748,6 +826,7 @@ class DiagnosticTests(unittest.TestCase):
             with socket.create_connection(responder.listener.getsockname(), timeout=3) as client:
                 client.settimeout(3)
                 client.sendall(b"\x16\x03\x03\x00\x01\x01")
+                client.shutdown(socket.SHUT_WR)
                 self.assertEqual(client.recv(1), b"")
 
         monitor.run.side_effect = exercise
@@ -755,6 +834,7 @@ class DiagnosticTests(unittest.TestCase):
             capture = str(Path(directory) / "capture.pcap")
             with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
                     patch.object(server_com, "initialize"), \
+                    patch.object(server_com, "DOWNLOAD_DIR", directory), \
                     patch.object(sgw_responder, "SgwResponder", side_effect=create_responder), \
                     patch.object(sgw_responder.shutil, "which", return_value="tcpdump"), \
                     patch.object(sgw_responder.subprocess, "Popen", return_value=process), \

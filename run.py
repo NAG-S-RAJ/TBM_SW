@@ -58,7 +58,7 @@ def main(argv=None):
     parser.add_argument("--simulate-transfer", action="store_true",
                         help="skip actual SGW firmware transfer")
     parser.add_argument("--sgw-responder", "--sgw-network", dest="sgw_responder", action="store_true",
-                        help="start TBM DNS and TCP-only response on an isolated lab network")
+                        help="start TBM DNS and TCP file receiver on an isolated lab network")
     parser.add_argument("--local-ip", type=ipaddress.IPv4Address,
                         help="TBM DNS listener address (default: 192.168.4.35)")
     parser.add_argument("--answer-ip", type=ipaddress.IPv4Address,
@@ -68,7 +68,7 @@ def main(argv=None):
     parser.add_argument("--sgw-ip", type=ipaddress.IPv4Address,
                         help="expected SGW TCP peer (default: 192.168.4.112)")
     parser.add_argument("--tcp-only", action="store_true",
-                        help="accept TCP without completing TLS (the responder default)")
+                        help="receive raw files over TCP without TLS (the responder default)")
     parser.add_argument("--hostname", type=dns_name, help="hostname to answer in SGW DNS queries")
     parser.add_argument("--record", type=dns_record, action="append", default=[],
                         help="additional DNS record as HOSTNAME=IP; can be repeated")
@@ -136,7 +136,7 @@ def main(argv=None):
                 hostname=hostname, records=records, ttl=args.dns_ttl if args.dns_ttl is not None else DNS_TTL,
                 cert=args.cert, key=args.key, client_ca=args.client_ca,
                 listen_mapping=args.listen_mapping, interface=args.interface or "eth0",
-                capture=capture, probe=args.probe,
+                capture=capture, probe=args.probe, receive_dir=server_com.DOWNLOAD_DIR,
             )
             responder.start()
             monitor.shutdown_callbacks.append(responder.stop)

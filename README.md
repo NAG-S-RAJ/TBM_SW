@@ -7,7 +7,7 @@ modules, organized by responsibility:
 | --- | --- |
 | `tbm/server_com.py` | Server registration, campaigns, downloads and progress |
 | `tbm/sgw_com.py` | SGW connectivity checks and HTTP firmware transfer |
-| `tbm/sgw_responder.py` | TBM-owned SGW DNS, TCP/TLS, mapping observation and capture |
+| `tbm/sgw_responder.py` | TBM-owned SGW DNS, TCP file reception, optional TLS observation and capture |
 | `tbm/campaign_control.py` | Campaign workers, cancellation and downloads |
 | `tbm/tbm_monitor.py` | TBM logging, WebSocket monitoring and packet capture |
 | `tbm/sgw_decoder.py` | Captured Ethernet and diagnostic protocol decoding |
@@ -113,7 +113,7 @@ changes; the commands do not configure the SGW itself.
 	sudo .venv/bin/python run.py --sgw-responder
 	```
 
-	Check for `DNS responder ready` and `TCP-only listener ready`. If a port is
+	Check for `DNS responder ready` and `TCP file receiver ready`. If a port is
 	already in use, inspect its owner with `sudo ss -ltnup` before stopping it.
 
 The default addresses and ports are:
@@ -136,9 +136,17 @@ The TBM responds to `certmanager.stage.nafta.fcagsdp.com` with `10.187.104.92`,
 TTL 300, and the sample DNS flags. It listens on `10.187.104.92:5000`; Linux
 performs the TCP handshake. The SGW must connect to port 5000; DNS does not
 change the destination port. Use `--tls-port 443` if the SGW expects port 443.
-Without a certificate the responder observes incoming
-data but does not complete TLS. It keeps the connection open until the peer
-disconnects or the responder stops. It also starts a separate `tcpdump` capture with
+Without a certificate, the responder waits for a raw file from the configured
+SGW IP. Send one file per TCP connection and close the sending side after the
+last byte; the TBM saves it under `DOWNLOAD_DIR` (normally
+`/home/admin/Downloads`) with a generated `sgw-*.bin` name. Empty connections
+do not create a file. An interrupted receive is discarded when the TBM stops or
+the socket reports an error. A clean TCP close marks the end of the file, but
+cannot prove that all intended bytes were sent: there is no length, checksum, or
+application-level acknowledgement in this protocol. The sender must not wait
+for an acknowledgement before closing its sending side.
+
+The responder also starts a separate `tcpdump` capture with
 a timestamped filename; the TBM monitor keeps its own capture and logs.
 Stopping the TBM stops the responder and both captures.
 The previous spelling `--sgw-network` is also accepted, as are `--local-ip`,
