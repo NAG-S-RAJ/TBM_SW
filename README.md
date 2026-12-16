@@ -52,6 +52,10 @@ the invoking user using `SUDO_UID` and `SUDO_GID`. Existing folders and files
 are not re-owned. When launched as root without sudo, outputs remain root-owned.
 Packet capture may require elevated privileges.
 
+The desktop monitor shows live server and capture status, SGW packet count and
+uptime. The full-width search bar filters the most recent 5,000 log entries in
+real-time; search does not remove entries from the saved log or stop forwarding them.
+
 `--mode linux` and `--mode windows` use the same TBM in simulation mode and
 skip firmware transfer. `--simulate-transfer` also skips transfer in Ethernet
 mode; progress and completion in simulation do not confirm an ECU update.

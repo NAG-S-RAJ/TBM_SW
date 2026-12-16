@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import io
 import json
+import queue
 import shutil
 import socket
 import ssl
@@ -826,6 +827,93 @@ class DiagnosticTests(unittest.TestCase):
         stop_responder.assert_called_once()
         websocket.close.assert_called_once()
         monitor.stop_capture.assert_called_once()
+
+    def test_monitor_window_filters_recent_activity_and_updates_status(self):
+        try:
+            import tkinter as tk
+        except ImportError as error:
+            self.skipTest(f"Tk unavailable: {error}")
+        try:
+            root = tk.Tk()
+        except tk.TclError as error:
+            self.skipTest(f"Tk display unavailable: {error}")
+        root.withdraw()
+        monitor = SimpleNamespace(
+            name="TBM", vin="TESTVIN", stop_event=threading.Event(),
+            view_queue=queue.Queue(), capture_processes=[], server_connected=False,
+            approved=False, sgw_packets=0, started_at=tbm_monitor.datetime.datetime.now(),
+        )
+        monitor.view_queue.put(("TBM", "first\ncontinued"))
+        monitor.view_queue.put(("SGW", "hello gateway"))
+        monitor.view_queue.put(("TBM", "third event"))
+        failures = []
+        mainloop = root.mainloop
+
+        def find(name, parent=root):
+            for child in parent.winfo_children():
+                if child.winfo_name() == name:
+                    return child
+                found = find(name, child)
+                if found is not None:
+                    return found
+            return None
+
+        def schedule(delay, action):
+            def guarded():
+                try:
+                    action()
+                except Exception as error:
+                    failures.append(error)
+                    root.quit()
+            root.after(delay, guarded)
+
+        def check_initial():
+            self.assertIn("first\ncontinued", find("log_view").get("1.0", "end"))
+            self.assertIn("hello gateway", find("log_view").get("1.0", "end"))
+            metric_0 = find("metric_0")
+            self.assertIsNotNone(metric_0, "metric_0 (server state) not found")
+            self.assertIn("Disconnected", metric_0.cget("text"))
+            monitor.approved = True
+            monitor.server_connected = True
+            monitor.sgw_packets = 42
+            monitor.capture_processes = [Mock(poll=Mock(return_value=None))]
+
+        def check_updated():
+            self.assertIn("Approved", find("metric_0").cget("text"))
+            self.assertIn("Running", find("metric_1").cget("text"))
+            self.assertIn("42", find("metric_2").cget("text"))
+            find("search").insert(0, "gateway")
+
+        def check_search_filtered():
+            displayed = find("log_view").get("1.0", "end")
+            self.assertIn("hello gateway", displayed)
+            self.assertNotIn("first", displayed)
+            self.assertNotIn("third", displayed)
+            find("search").delete(0, "end")
+
+        def check_search_cleared():
+            displayed = find("log_view").get("1.0", "end")
+            self.assertIn("hello gateway", displayed)
+            self.assertIn("third event", displayed)
+            root.quit()
+
+        def run_steps():
+            schedule(100, check_initial)
+            schedule(350, check_updated)
+            schedule(600, check_search_filtered)
+            schedule(850, check_search_cleared)
+            schedule(3000, lambda: (failures.append(AssertionError("monitor test timed out")), root.quit()))
+            mainloop()
+
+        try:
+            with patch.object(tk, "Tk", return_value=root), \
+                    patch.object(root, "mainloop", side_effect=run_steps), \
+                    patch.object(tbm_monitor, "WINDOW_MAX_LINES", 10):
+                tbm_monitor.TbmMonitor._run_window(monitor, threading.Event())
+        finally:
+            root.destroy()
+        if failures:
+            raise failures[0]
 
     def test_default_output_directories_are_siblings_of_tbm(self):
         self.assertEqual(output_paths.LOG_DIR, output_paths.TBM_DIR.parent / "Logs")

@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
@@ -515,42 +516,59 @@ class TbmMonitor:
 
     def _run_window(self, stop_requested):
         import tkinter as tk
-        from tkinter import messagebox, scrolledtext
+        from tkinter import messagebox
 
         root = tk.Tk()
         root.title(f"TBM Monitor - {self.vin or self.name}")
-        root.geometry("1100x650")
-        root.configure(bg="#111415")
+        root.geometry("1300x820")
+        root.minsize(900, 640)
+        
+        bg = "#0a0e14"
+        surface = "#11161d"
+        surface2 = "#1a2332"
+        accent = "#00d9ff"
+        accent_muted = "#00b3cc"
+        success = "#00ff88"
+        warning = "#ffaa00"
+        error = "#ff4444"
+        text_primary = "#ffffff"
+        text_secondary = "#b0bcc4"
+        text_muted = "#7a8a98"
+        
+        font = "Segoe UI" if IS_WINDOWS else "DejaVu Sans"
+        mono = "Consolas" if IS_WINDOWS else "DejaVu Sans Mono"
+        root.configure(bg=bg)
 
-        toolbar = tk.Frame(root, bg="#191d1f")
-        toolbar.pack(fill="x")
-        status = tk.Label(toolbar, bg="#191d1f", fg="#edf0ef", anchor="w",
-                          font=("Segoe UI" if IS_WINDOWS else "DejaVu Sans", 10))
-        status.pack(side="left", padx=10, pady=6, fill="x", expand=True)
-        autoscroll = tk.BooleanVar(value=True)
-        tk.Checkbutton(toolbar, text="Auto-scroll", variable=autoscroll, bg="#191d1f", fg="#edf0ef",
-                       selectcolor="#111415", activebackground="#191d1f").pack(side="right", padx=6)
-        filters = {}
-        for source in ("TX -> SERVER", "RX <- SERVER", "SGW", "CAPTURE", "TBM"):
-            filters[source] = tk.BooleanVar(value=True)
-            tk.Checkbutton(toolbar, text=source, variable=filters[source], bg="#191d1f", fg="#edf0ef",
-                           selectcolor="#111415", activebackground="#191d1f").pack(side="right")
+        topbar = tk.Frame(root, bg=surface, height=90)
+        topbar.pack(fill="x")
+        topbar.pack_propagate(False)
 
-        view = scrolledtext.ScrolledText(root, bg="#111415", fg="#edf0ef", insertbackground="#edf0ef",
-                                         font=("Consolas" if IS_WINDOWS else "DejaVu Sans Mono", 9), wrap="none")
-        view.pack(fill="both", expand=True)
-        colors = {"TX -> SERVER": "#78dbc5", "RX <- SERVER": "#8ab4f8", "SGW": "#eed29a",
-                  "CAPTURE": "#c9a0f0", "TBM": "#cad7d2"}
-        for source, color in colors.items():
-            view.tag_configure(source, foreground=color)
-        view.tag_configure("ERROR", foreground="#efb5a9")
+        topbar_content = tk.Frame(topbar, bg=surface)
+        topbar_content.pack(fill="both", expand=True, padx=24, pady=16)
 
-        def stop():
+        left_section = tk.Frame(topbar_content, bg=surface)
+        left_section.pack(side="left", fill="both", expand=True)
+        
+        tk.Label(left_section, text="⚙  TBM OPERATIONS", bg=surface, fg=accent,
+                 font=(font, 10, "bold")).pack(anchor="w")
+        tk.Label(left_section, text="Live System Monitor", bg=surface, fg=text_primary,
+                 font=(font, 26, "bold")).pack(anchor="w", pady=(4, 0))
+
+        btn_frame = tk.Frame(topbar_content, bg=surface)
+        btn_frame.pack(side="right", fill="y", padx=(20, 0))
+        
+        tbm_process = None
+        is_running = [True]
+        
+        def stop_tbm():
+            """Stop TBM and save logs (keeps monitor open)"""
             if self.stop_event.is_set():
                 return
-            stop_button.configure(state="disabled", text="Stopping...")
+            stop_button.configure(state="disabled")
+            run_button.configure(state="disabled")
             root.update_idletasks()
             self._shutdown_connection()
+            is_running[0] = False
             exit_code = 0
             try:
                 for path in self.save_default():
@@ -559,37 +577,207 @@ class TbmMonitor:
                 self.log("TBM", f"ERROR saving capture and logs: {error}; temporary capture: {self.capture_file}")
                 messagebox.showerror("Save failed", f"{error}\nTemporary capture: {self.capture_file}", parent=root)
                 exit_code = 1
+            self.log("TBM", "⏹ TBM Stopped - Use 'Run' to restart")
+            stop_button.configure(state="normal")
+            run_button.configure(state="normal")
+        
+        def run_tbm():
+            """Start/restart TBM"""
+            if is_running[0]:
+                self.log("TBM", "⚠ TBM is already running")
+                return
+            
+            run_button.configure(state="disabled")
+            self.log("TBM", "▶ Starting TBM...")
+            root.update_idletasks()
+            
+            self.stop_event.clear()
+            is_running[0] = True
+            self.started_at = datetime.datetime.now()
+            self.sgw_packets = 0
+            self.server_connected = False
+            self.approved = False
+            
+            self.start_capture()
+            self.log("TBM", "✓ TBM Restarted")
+            stop_button.configure(state="normal")
+            run_button.configure(state="normal")
+        
+        def on_window_close():
+            """Close monitor window"""
             root.destroy()
             sys.stdout.flush()
-            os._exit(exit_code)
+            os._exit(0)
 
-        stop_button = tk.Button(toolbar, text="Stop TBM & Save", command=stop, bg="#78dbc5", fg="#10251f",
-                                activebackground="#a0ebd8", relief="flat", padx=12)
-        stop_button.pack(side="right", padx=10, pady=4)
-        root.protocol("WM_DELETE_WINDOW", stop)
+        stop_button = tk.Button(btn_frame, text="⏹  Stop", command=stop_tbm, bg=error, fg=text_primary,
+                                activebackground="#ff6666", activeforeground=text_primary,
+                                font=(font, 10, "bold"), relief="flat",
+                                padx=16, pady=10, cursor="hand2", bd=0)
+        stop_button.pack(side="left", padx=(0, 10))
+        
+        run_button = tk.Button(btn_frame, text="▶  Run", command=run_tbm, bg=success, fg="#000000",
+                               activebackground="#00ff99", activeforeground="#000000",
+                               font=(font, 10, "bold"), relief="flat",
+                               padx=16, pady=10, cursor="hand2", bd=0)
+        run_button.pack(side="left")
+        
+        root.protocol("WM_DELETE_WINDOW", on_window_close)
+
+        metrics = tk.Frame(root, bg=bg, height=140)
+        metrics.pack(fill="x", padx=24, pady=(12, 16))
+        metrics.pack_propagate(False)
+        
+        metrics.grid_columnconfigure(0, weight=1, uniform="metric")
+        metrics.grid_columnconfigure(1, weight=1, uniform="metric")
+        metrics.grid_columnconfigure(2, weight=1, uniform="metric")
+        metrics.grid_columnconfigure(3, weight=1, uniform="metric")
+
+        def make_metric(col, icon, title, detail):
+            card = tk.Frame(metrics, bg=surface2, highlightbackground="#2a3844", highlightthickness=1)
+            card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 6, 0 if col == 3 else 6), pady=0)
+            
+            top = tk.Frame(card, bg=surface2)
+            top.pack(fill="x", padx=16, pady=(14, 4))
+            tk.Label(top, text=icon, bg=surface2, fg=accent, font=(font, 16)).pack(side="left")
+            tk.Label(top, text=title, bg=surface2, fg=text_muted, font=(font, 9, "bold"), anchor="w").pack(side="left", padx=(10, 0), fill="x", expand=True)
+            
+            value = tk.Label(card, name=f"metric_{col}", text="—", bg=surface2, fg=text_primary, font=(mono, 18, "bold"), anchor="w")
+            value.pack(fill="x", padx=16, pady=(4, 2))
+            
+            tk.Label(card, text=detail, bg=surface2, fg=text_muted, font=(font, 8), anchor="w").pack(fill="x", padx=16, pady=(2, 14))
+            return value
+
+        server_value = make_metric(0, "🌐", "SERVER", "WebSocket connection")
+        capture_value = make_metric(1, "📡", "CAPTURE", f"Interface: {CAPTURE_INTERFACE}")
+        packet_value = make_metric(2, "📦", "SGW TRAFFIC", "Packets observed")
+        uptime_value = make_metric(3, "⏱", "SESSION TIME", "Elapsed duration")
+
+        content = tk.Frame(root, bg=bg)
+        content.pack(fill="both", expand=True, padx=24, pady=(0, 24))
+
+        activity_header = tk.Frame(content, bg=bg)
+        activity_header.pack(fill="x", pady=(0, 14))
+        tk.Label(activity_header, text="📋  Activity Stream", bg=bg, fg=text_primary,
+                 font=(font, 14, "bold"), anchor="w").pack(side="left")
+        count_label = tk.Label(activity_header, bg=bg, fg=text_muted, font=(font, 9), anchor="e")
+        count_label.pack(side="right")
+
+        toolbar = tk.Frame(content, bg=surface2, highlightbackground="#2a3844", highlightthickness=1)
+        toolbar.pack(fill="x", pady=(0, 0))
+
+        search_container = tk.Frame(toolbar, bg=surface2)
+        search_container.pack(fill="both", expand=True, padx=16, pady=12)
+        
+        tk.Label(search_container, text="🔍", bg=surface2, fg=text_muted, font=(font, 11)).pack(side="left", padx=(0, 12))
+        query = tk.StringVar()
+        search = tk.Entry(search_container, name="search", textvariable=query, bg=surface, fg=text_primary,
+                          insertbackground=accent, relief="flat", font=(font, 11), 
+                          highlightthickness=1, highlightbackground="#2a3844", highlightcolor=accent)
+        search.pack(side="left", fill="both", expand=True, ipady=7, ipadx=10)
+        
+        autoscroll = tk.BooleanVar(value=True)
+        tk.Checkbutton(search_container, text="Auto-scroll", variable=autoscroll, bg=surface2, fg=text_secondary,
+                       selectcolor=accent, activebackground=surface2, activeforeground=accent,
+                       font=(font, 9)).pack(side="right", padx=(12, 0), pady=0)
+
+        filters = {}
+        colors = {"TX -> SERVER": "#78dbc5", "RX <- SERVER": "#8ab4f8", "SGW": "#eed29a",
+                  "CAPTURE": "#c9a0f0", "TBM": "#cad7d2"}
+        history = deque()
+        visible_count = 0
+        redraw_job = None
+
+        log_frame = tk.Frame(content, bg=surface2, highlightbackground="#2a3844", highlightthickness=1)
+        log_frame.pack(fill="both", expand=True, pady=(12, 0))
+        
+        view = tk.Text(log_frame, name="log_view", bg=surface, fg=text_primary, insertbackground=accent, 
+                       relief="flat", font=(mono, 9), wrap="none", padx=12, pady=10, state="disabled")
+        yscroll = tk.Scrollbar(log_frame, orient="vertical", command=view.yview, bg=surface, troughcolor=surface2, activebackground=accent)
+        xscroll = tk.Scrollbar(log_frame, orient="horizontal", command=view.xview, bg=surface, troughcolor=surface2, activebackground=accent)
+        view.configure(yscrollcommand=yscroll.set, xscrollcommand=xscroll.set)
+        yscroll.pack(side="right", fill="y")
+        xscroll.pack(side="bottom", fill="x")
+        view.pack(fill="both", expand=True)
+        
+        for source, color in colors.items():
+            view.tag_configure(source, foreground=color)
+        view.tag_configure("ERROR", foreground=error)
+
+        def matches(source, line):
+            return query.get().strip().casefold() in line.casefold()
+
+        def insert_line(source, line):
+            tags = (source, "ERROR") if "ERROR" in line or "failed" in line.lower() else (source,)
+            view.insert("end", line + "\n", tags)
+
+        def update_count():
+            count_label.configure(text=f"{visible_count:,} shown  /  {len(history):,} recent")
+
+        def redraw():
+            nonlocal redraw_job, visible_count
+            redraw_job = None
+            view.configure(state="normal")
+            view.delete("1.0", "end")
+            visible_count = 0
+            for source, line in history:
+                if matches(source, line):
+                    insert_line(source, line)
+                    visible_count += 1
+            view.configure(state="disabled")
+            if autoscroll.get():
+                view.see("end")
+            update_count()
+
+        def schedule_redraw(*_):
+            nonlocal redraw_job
+            if redraw_job is not None:
+                root.after_cancel(redraw_job)
+            redraw_job = root.after(150, redraw)
+
+        query.trace_add("write", schedule_redraw)
 
         def poll():
+            nonlocal visible_count
             if stop_requested.is_set():
-                stop()
+                exit_monitor()
                 return
+            view.configure(state="normal")
             for _ in range(500):
                 try:
                     source, line = self.view_queue.get_nowait()
                 except queue.Empty:
                     break
-                if not filters.get(source, tk.BooleanVar(value=True)).get():
-                    continue
-                tags = (source, "ERROR") if "ERROR" in line or "failed" in line.lower() else (source,)
-                view.insert("end", line + "\n", tags)
-            excess = int(view.index("end-1c").split(".")[0]) - WINDOW_MAX_LINES
-            if excess > 0:
-                view.delete("1.0", f"{excess}.0")
+                if len(history) == WINDOW_MAX_LINES:
+                    old_source, old_line = history.popleft()
+                    if redraw_job is None and matches(old_source, old_line):
+                        lines = old_line.count("\n") + 1
+                        view.delete("1.0", f"{lines + 1}.0")
+                        visible_count -= 1
+                history.append((source, line))
+                if redraw_job is None and matches(source, line):
+                    insert_line(source, line)
+                    visible_count += 1
+            view.configure(state="disabled")
             if autoscroll.get():
                 view.see("end")
-            capture = "running" if any(p.poll() is None for p in self.capture_processes) else "stopped"
-            server = "approved (forwarding logs)" if self.approved else "connected" if self.server_connected else "disconnected"
-            status.configure(text=f"VIN {self.vin or '-'}  |  Server {server}"
-                                  f"  |  Capture {capture} on {CAPTURE_INTERFACE} ({SGW_MAC})  |  SGW packets {self.sgw_packets}")
+            
+            capture_states = [p.poll() is None for p in self.capture_processes]
+            capture_running = bool(capture_states) and all(capture_states)
+            capture = "🟢 Running" if capture_running else "🟡 Degraded" if any(capture_states) else "🔴 Stopped"
+            
+            server_status = "Approved" if self.approved else "Connected" if self.server_connected else "Disconnected"
+            server_icon = "🟢" if self.approved else "🟡" if self.server_connected else "🔴"
+            
+            server_value.configure(text=f"{server_icon} {server_status}", fg=success if self.approved else warning if self.server_connected else error)
+            capture_value.configure(text=capture, fg=success if capture_running else warning)
+            packet_value.configure(text=f"{self.sgw_packets:,}", fg=accent)
+            
+            seconds = max(0, int((datetime.datetime.now() - self.started_at).total_seconds()))
+            hours, remainder = divmod(seconds, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            uptime_value.configure(text=f"{hours:02}:{minutes:02}:{seconds:02}", fg=accent)
+            
+            update_count()
             root.after(200, poll)
 
         poll()
