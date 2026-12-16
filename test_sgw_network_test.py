@@ -25,10 +25,102 @@ from doipclient.messages import VehicleIdentificationRequest, VehicleIdentificat
 
 import sgw_network_test as diagnostic
 import run as launcher
-from tbm import tbm_monitor, server_com, sgw_com, sgw_decoder, sgw_responder
+from tbm import network_setup, output_paths, tbm_monitor, server_com, sgw_com, sgw_decoder, sgw_responder
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_network_setup_updates_profile_then_neighbor(self):
+        commands = []
+        current = {"method": "auto", "addresses": "", "mac": "", "live": False}
+
+        def run(*command):
+            commands.append(command)
+            if command[:4] == ("nmcli", "--escape", "no", "-g"):
+                field = command[4]
+                return {"GENERAL.CONNECTION": "Wired connection 1", "ipv4.method": current["method"],
+                        "ipv4.addresses": current["addresses"],
+                        "802-3-ethernet.cloned-mac-address": current["mac"]}[field]
+            if command[:3] == ("nmcli", "connection", "modify"):
+                current.update(method="manual", addresses=network_setup.TBM_ADDRESS, mac=network_setup.TBM_MAC)
+            elif command[:3] == ("nmcli", "connection", "up"):
+                current["live"] = True
+            elif command[:4] == ("ip", "-j", "link", "show"):
+                return json.dumps([{"address": network_setup.TBM_MAC if current["live"] else "00:00:00:00:00:00"}])
+            elif command[:5] == ("ip", "-j", "-4", "addr", "show"):
+                return json.dumps([{"addr_info": [{"local": "192.168.4.35", "prefixlen": 24}]}])
+            elif command[:4] == ("ip", "-j", "route", "get"):
+                return json.dumps([{"dev": "eth0"}])
+            return ""
+
+        with patch.object(network_setup.os, "geteuid", return_value=0, create=True), \
+                patch.object(network_setup, "_run", side_effect=run):
+            network_setup.configure_network(Mock())
+            modify = next(i for i, call in enumerate(commands) if call[:3] == ("nmcli", "connection", "modify"))
+            activate = next(i for i, call in enumerate(commands) if call[:3] == ("nmcli", "connection", "up"))
+            neighbor = next(i for i, call in enumerate(commands) if call[:3] == ("ip", "neigh", "replace"))
+            self.assertLess(modify, activate)
+            self.assertLess(activate, neighbor)
+            self.assertIn("192.168.4.35/24", commands[modify])
+            self.assertIn("ec:fa:03:00:cb:11", commands[neighbor])
+            commands.clear()
+            network_setup.configure_network(Mock())
+            self.assertFalse(any(call[:3] in (("nmcli", "connection", "modify"), ("nmcli", "connection", "up"))
+                                 for call in commands))
+            self.assertTrue(any(call[:3] == ("ip", "neigh", "replace") for call in commands))
+
+    def test_network_setup_refuses_other_active_profile(self):
+        with patch.object(network_setup.os, "geteuid", return_value=0, create=True), \
+                patch.object(network_setup, "_run", return_value="Other connection") as run:
+            with self.assertRaisesRegex(RuntimeError, "refusing to replace"):
+                network_setup.configure_network(Mock())
+        self.assertEqual(run.call_count, 1)
+
+    def test_network_setup_rejects_gateway_route(self):
+        with patch.object(network_setup.os, "geteuid", return_value=0, create=True), \
+                patch.object(network_setup, "_run", return_value="Wired connection 1") as run, \
+                patch.object(network_setup, "_profile_value", side_effect=[
+                    "manual", network_setup.TBM_ADDRESS, network_setup.TBM_MAC]), \
+                patch.object(network_setup, "_live_configuration_matches", return_value=True), \
+                patch.object(network_setup, "_ip_data", return_value={"dev": "eth0", "gateway": "192.168.4.1"}):
+            with self.assertRaisesRegex(RuntimeError, "not directly routed"):
+                network_setup.configure_network(Mock())
+        self.assertFalse(any(call.args[:3] == ("ip", "neigh", "replace") for call in run.call_args_list))
+
+    def test_network_setup_requires_sudo(self):
+        with patch.object(network_setup.os, "geteuid", return_value=1000, create=True), \
+                patch.object(network_setup, "_run") as run:
+            with self.assertRaisesRegex(RuntimeError, "requires sudo"):
+                network_setup.configure_network(Mock())
+            run.assert_not_called()
+
+    def test_launcher_skips_or_rejects_conflicting_network_setup(self):
+        args = SimpleNamespace(skip_network_setup=True, local_ip="192.168.4.99", sgw_ip=None)
+        with patch.object(network_setup, "is_raspberry_pi", return_value=True), \
+                patch.object(network_setup, "configure_network") as configure:
+            launcher.prepare_network(args)
+            configure.assert_not_called()
+            args.skip_network_setup = False
+            with self.assertRaisesRegex(ValueError, "conflicts"):
+                launcher.prepare_network(args)
+            configure.assert_not_called()
+
+    def test_network_setup_failure_stops_launcher(self):
+        monitor = Mock()
+        with patch.object(network_setup, "is_raspberry_pi", return_value=True), \
+                patch.object(network_setup, "configure_network", side_effect=RuntimeError("profile missing")), \
+                patch.object(tbm_monitor, "TbmMonitor", return_value=monitor) as create_monitor, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            result = launcher.main(["--sgw-responder"])
+        self.assertEqual(result, 1)
+        self.assertIn("profile missing", output.getvalue())
+        create_monitor.assert_not_called()
+
+    def test_network_command_reports_subprocess_errors(self):
+        error = subprocess.CalledProcessError(1, ["nmcli"], stderr="profile unavailable")
+        with patch.object(network_setup.subprocess, "run", side_effect=error):
+            with self.assertRaisesRegex(RuntimeError, "nmcli failed: profile unavailable"):
+                network_setup._run("nmcli", "connection", "show")
+
     def test_monitor_identifies_tls_client_hello_header(self):
         payload = b"\x16\x03\x03\x00\x04\x01\x00\x00\x00"
         self.assertEqual(sgw_decoder.decode_application(payload, 48909, 443, "TCP"),
@@ -735,6 +827,87 @@ class DiagnosticTests(unittest.TestCase):
         websocket.close.assert_called_once()
         monitor.stop_capture.assert_called_once()
 
+    def test_default_output_directories_are_siblings_of_tbm(self):
+        self.assertEqual(output_paths.LOG_DIR, output_paths.TBM_DIR.parent / "Logs")
+        self.assertEqual(output_paths.MANIFEST_DIR, output_paths.TBM_DIR.parent / "Manifest")
+        self.assertEqual(launcher.LOG_DIR, output_paths.LOG_DIR)
+        self.assertEqual(launcher.MANIFEST_DIR, output_paths.MANIFEST_DIR)
+        self.assertEqual(tbm_monitor.LOG_DIR, output_paths.LOG_DIR)
+
+    def test_monitor_saves_log_and_capture_in_log_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "capture.pcap"
+            source.write_bytes(b"capture data")
+            monitor = object.__new__(tbm_monitor.TbmMonitor)
+            monitor.name = "TBM"
+            monitor.vin = "VIN"
+            monitor.started_at = tbm_monitor.datetime.datetime.now()
+            monitor.capture_file = str(source)
+            monitor.server_http_url = None
+            monitor.lock = threading.Lock()
+            monitor.lines = ["example log"]
+            monitor.log = Mock()
+            with patch.object(tbm_monitor, "LOG_DIR", root / "Logs"), \
+                    patch.object(tbm_monitor, "IS_WINDOWS", False), \
+                    patch.object(tbm_monitor.shutil, "which", return_value=None):
+                saved = monitor.save_default()
+            paths = [Path(path) for path in saved]
+            self.assertEqual({path.suffix for path in paths}, {".pcap", ".log"})
+            self.assertTrue(all(path.parent == root / "Logs" for path in paths))
+            self.assertEqual(next(path for path in paths if path.suffix == ".pcap").read_bytes(), b"capture data")
+            self.assertEqual(next(path for path in paths if path.suffix == ".log").read_text(), "example log\n")
+
+    def test_monitor_saves_log_without_capture(self):
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = object.__new__(tbm_monitor.TbmMonitor)
+            monitor.name = "TBM"
+            monitor.vin = ""
+            monitor.started_at = tbm_monitor.datetime.datetime.now()
+            monitor.capture_file = None
+            monitor.lock = threading.Lock()
+            monitor.lines = ["startup failed"]
+            with patch.object(tbm_monitor, "LOG_DIR", Path(directory) / "Logs"):
+                saved = monitor.save_default()
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(Path(saved[0]).read_text(), "startup failed\n")
+
+    def test_terminal_saves_automatically_on_stop(self):
+        stop = threading.Event()
+        stop.set()
+        monitor = SimpleNamespace(log=Mock(), _shutdown_connection=Mock(), save_default=Mock(return_value=["saved.log"]))
+        with patch.object(tbm_monitor.os, "_exit", side_effect=SystemExit) as exit_process, \
+                patch("builtins.print"):
+            with self.assertRaises(SystemExit):
+                tbm_monitor.TbmMonitor._run_terminal(monitor, stop)
+        monitor._shutdown_connection.assert_called_once()
+        monitor.save_default.assert_called_once()
+        exit_process.assert_called_once_with(0)
+
+    def test_terminal_reports_save_error(self):
+        stop = threading.Event()
+        stop.set()
+        monitor = SimpleNamespace(log=Mock(), _shutdown_connection=Mock(), capture_file="temporary.pcap",
+                                  save_default=Mock(side_effect=OSError("disk full")))
+        with patch.object(tbm_monitor.os, "_exit", side_effect=SystemExit) as exit_process:
+            with self.assertRaises(SystemExit):
+                tbm_monitor.TbmMonitor._run_terminal(monitor, stop)
+        self.assertIn("disk full", monitor.log.call_args.args[1])
+        exit_process.assert_called_once_with(1)
+
+    def test_output_ownership_applies_only_to_new_files_and_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "Manifest"
+            with patch.object(output_paths, "sudo_owner", return_value=(123, 456)), \
+                    patch.object(output_paths.os, "chown", create=True) as chown, \
+                    patch.object(output_paths.os, "fchown", create=True) as fchown:
+                output_paths.ensure_output_dir(folder)
+                output_paths.ensure_output_dir(folder)
+                with tempfile.TemporaryFile() as output:
+                    output_paths.set_file_owner(output)
+                    fchown.assert_called_once_with(output.fileno(), 123, 456)
+                chown.assert_called_once_with(folder, 123, 456)
+
     def test_master_starts_tbm_without_sgw_diagnostic(self):
         monitor = Mock()
         with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
@@ -755,6 +928,7 @@ class DiagnosticTests(unittest.TestCase):
         responder = Mock()
         with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
                 patch.object(server_com, "initialize"), \
+                patch.object(launcher, "ensure_output_dir"), \
                 patch.object(sgw_responder, "SgwResponder", return_value=responder) as create, \
                 patch.dict(sys.modules, {"sgw_network_test": None}):
             result = launcher.main(["--sgw-network", "--tcp-only", "--endpoint-ip", "10.187.104.92"])
@@ -762,6 +936,8 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(create.call_args.kwargs["endpoint_ip"], "10.187.104.92")
         self.assertEqual(create.call_args.kwargs["answer_ip"], "10.187.104.92")
         self.assertEqual(create.call_args.kwargs["tcp_port"], 5000)
+        self.assertEqual(create.call_args.kwargs["receive_dir"], launcher.MANIFEST_DIR)
+        self.assertEqual(create.call_args.kwargs["capture"].parent, launcher.LOG_DIR)
         responder.start.assert_called_once()
         self.assertEqual(monitor.shutdown_callbacks, [responder.stop])
         responder.stop.assert_called_once()
@@ -834,7 +1010,7 @@ class DiagnosticTests(unittest.TestCase):
             capture = str(Path(directory) / "capture.pcap")
             with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
                     patch.object(server_com, "initialize"), \
-                    patch.object(server_com, "DOWNLOAD_DIR", directory), \
+                    patch.object(launcher, "MANIFEST_DIR", Path(directory)), \
                     patch.object(sgw_responder, "SgwResponder", side_effect=create_responder), \
                     patch.object(sgw_responder.shutil, "which", return_value="tcpdump"), \
                     patch.object(sgw_responder.subprocess, "Popen", return_value=process), \
@@ -852,10 +1028,12 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_master_does_not_run_tbm_if_responder_fails(self):
         monitor = Mock()
+        monitor.save_default.return_value = []
         responder = Mock()
         responder.start.side_effect = OSError("address unavailable")
         with patch.object(tbm_monitor, "TbmMonitor", return_value=monitor), \
                 patch.object(server_com, "initialize"), \
+                patch.object(launcher, "ensure_output_dir"), \
                 patch.object(sgw_responder, "SgwResponder", return_value=responder):
             result = launcher.main(["--sgw-responder"])
         self.assertEqual(result, 1)

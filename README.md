@@ -10,6 +10,7 @@ modules, organized by responsibility:
 | `tbm/sgw_responder.py` | TBM-owned SGW DNS, TCP file reception, optional TLS observation and capture |
 | `tbm/campaign_control.py` | Campaign workers, cancellation and downloads |
 | `tbm/tbm_monitor.py` | TBM logging, WebSocket monitoring and packet capture |
+| `tbm/output_paths.py` | Output folders and sudo-user ownership |
 | `tbm/sgw_decoder.py` | Captured Ethernet and diagnostic protocol decoding |
 | `tbm/proxy_auth.py` | Windows proxy authentication |
 | `sgw_network_test.py` | Standalone SGW DNS, TCP and TLS diagnostic |
@@ -36,16 +37,20 @@ wired connection to the SGW.
 Start the Ethernet TBM without the optional DNS/TCP responder:
 
 ```sh
-.venv/bin/python run.py
+sudo .venv/bin/python run.py
 ```
 
-The monitor starts packet capture and connects to the server. An unregistered
+On Raspberry Pi, startup configures the SGW network as described below; use
+`--skip-network-setup` to leave it unchanged. The monitor starts packet capture
+and connects to the server. An unregistered
 device must be approved from the dashboard before it appears as connected and
 can receive campaigns. Stop using the monitor's Stop action or `Ctrl+C` in
-terminal mode; choose a name to save the capture and log, or enter `-` to
-discard them. Packet capture may require elevated privileges; the integrated
-responder commands below run the TBM with `sudo` and can create root-owned
-output files.
+terminal mode. The monitor automatically saves its log and capture in
+`../Logs` beside `TBM_SW`; if capture is unavailable, it still saves the log. When the TBM
+is started with `sudo`, newly created output files and folders are assigned to
+the invoking user using `SUDO_UID` and `SUDO_GID`. Existing folders and files
+are not re-owned. When launched as root without sudo, outputs remain root-owned.
+Packet capture may require elevated privileges.
 
 `--mode linux` and `--mode windows` use the same TBM in simulation mode and
 skip firmware transfer. `--simulate-transfer` also skips transfer in Ethernet
@@ -71,6 +76,38 @@ SGW-facing interface is `eth0`, the SGW is `192.168.4.112` with MAC
 `ec:fa:03:00:cb:11`, and the Pi's DNS address is `192.168.4.35` on a `/24`
 network. Confirm these values and the network prefix for your lab before making
 changes; the commands do not configure the SGW itself.
+
+On Raspberry Pi, every `run.py` startup automatically configures the
+NetworkManager profile `Wired connection 1` for `eth0`: manual IPv4
+`192.168.4.35/24` and cloned MAC `ec:fa:03:00:c6:11`. **This replaces the
+profile's existing IPv4 addresses and can interrupt connectivity.** The profile
+is reactivated only if its settings or the active interface differ. An active
+different profile on `eth0` is not replaced. After checking that the SGW route
+is directly on `eth0`, the TBM replaces the neighbor entry for
+`192.168.4.112` with `ec:fa:03:00:cb:11`. NetworkManager settings persist
+across reboots; the neighbor entry is reapplied on each TBM startup. If setup
+fails after changing the profile, the change is not automatically rolled back.
+This setup requires `sudo`, `nmcli`, and `ip`.
+
+Use `--skip-network-setup` to leave the network unchanged, including on a
+different lab setup. On non-Raspberry Pi systems the automatic setup is
+skipped. A custom `--local-ip` or `--sgw-ip` requires `--skip-network-setup`
+on the Pi. `--interface` selects the capture interface and does not change the
+automatic setup's `eth0` target.
+
+For the configuration above, start the responder with the Pi address as both
+DNS answer and endpoint:
+
+```sh
+sudo .venv/bin/python run.py --sgw-responder \
+  --local-ip 192.168.4.35 --answer-ip 192.168.4.35 --endpoint-ip 192.168.4.35
+```
+
+The responder otherwise defaults to `10.187.104.92` for the answer and TCP
+endpoint. Automatic network setup does not assign that address. To use it,
+configure it separately and ensure the SGW has a route to it.
+
+For manual setup, use `--skip-network-setup` and follow these steps:
 
 1. Check the Pi's addresses, SGW route, and existing neighbor entry:
 
@@ -110,7 +147,7 @@ changes; the commands do not configure the SGW itself.
 	the integrated responder:
 
 	```sh
-	sudo .venv/bin/python run.py --sgw-responder
+	sudo .venv/bin/python run.py --skip-network-setup --sgw-responder
 	```
 
 	Check for `DNS responder ready` and `TCP file receiver ready`. If a port is
@@ -138,16 +175,18 @@ performs the TCP handshake. The SGW must connect to port 5000; DNS does not
 change the destination port. Use `--tls-port 443` if the SGW expects port 443.
 Without a certificate, the responder waits for a raw file from the configured
 SGW IP. Send one file per TCP connection and close the sending side after the
-last byte; the TBM saves it under `DOWNLOAD_DIR` (normally
-`/home/admin/Downloads`) with a generated `sgw-*.bin` name. Empty connections
+last byte; the TBM saves it in `../Manifest` beside `TBM_SW` with a generated `sgw-*.bin`
+name. Server firmware downloads remain in `DOWNLOAD_DIR` (normally
+`/home/admin/Downloads`). Empty connections
 do not create a file. An interrupted receive is discarded when the TBM stops or
 the socket reports an error. A clean TCP close marks the end of the file, but
 cannot prove that all intended bytes were sent: there is no length, checksum, or
 application-level acknowledgement in this protocol. The sender must not wait
 for an acknowledgement before closing its sending side.
 
-The responder also starts a separate `tcpdump` capture with
-a timestamped filename; the TBM monitor keeps its own capture and logs.
+The responder also starts a separate `tcpdump` capture in `../Logs` with
+a timestamped filename; `--capture` overrides that path. The TBM monitor
+keeps its own capture and log in the same folder.
 Stopping the TBM stops the responder and both captures.
 The previous spelling `--sgw-network` is also accepted, as are `--local-ip`,
 `--answer-ip`, `--endpoint-ip`, and `--sgw-ip` for lab overrides. A listener
@@ -170,8 +209,9 @@ The responder only answers the configured hostnames; although its sample DNS
 flags advertise recursion, it does not resolve other names recursively. DNS
 answers do not configure a route to the returned address.
 
-After the test, stop the TBM and remove only the temporary entries you added
-for this test:
+After a manual setup, stop the TBM and remove only the temporary entries you
+added for this test. These commands do not undo persistent NetworkManager
+settings:
 
 ```sh
 sudo ip neigh del 192.168.4.112 dev eth0
@@ -235,7 +275,7 @@ To check the SGW's DoIP TCP port and request its vehicle identification on an
 authorized test network, run:
 
 ```sh
-.venv/bin/python run.py --mode doip-check --doip-ip 192.168.4.112
+sudo .venv/bin/python run.py --mode doip-check --doip-ip 192.168.4.112
 ```
 
 This only checks TCP connectivity and performs a UDP identification request;

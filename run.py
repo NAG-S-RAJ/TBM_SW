@@ -5,6 +5,8 @@ import ipaddress
 import os
 import time
 
+from tbm.output_paths import LOG_DIR, MANIFEST_DIR, ensure_output_dir
+
 
 def dns_name(value):
     name = value.rstrip(".").lower()
@@ -49,6 +51,20 @@ def port(value):
     return number
 
 
+def prepare_network(args):
+    if args.skip_network_setup:
+        return
+    from tbm import network_setup
+
+    if not network_setup.is_raspberry_pi():
+        return
+    if args.local_ip and str(args.local_ip) != network_setup.TBM_ADDRESS.split("/")[0]:
+        raise ValueError("custom --local-ip conflicts with automatic network setup; use --skip-network-setup")
+    if args.sgw_ip and str(args.sgw_ip) != network_setup.SGW_ADDRESS:
+        raise ValueError("custom --sgw-ip conflicts with automatic network setup; use --skip-network-setup")
+    network_setup.configure_network(lambda message: print(f"[NETWORK] {message}", flush=True))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Launch TBM software")
     parser.add_argument("--mode", choices=("ethernet", "linux", "windows", "doip-check"),
@@ -57,6 +73,8 @@ def main(argv=None):
                         help="target IPv4 address for --mode doip-check")
     parser.add_argument("--simulate-transfer", action="store_true",
                         help="skip actual SGW firmware transfer")
+    parser.add_argument("--skip-network-setup", action="store_true",
+                        help="skip automatic Raspberry Pi SGW network configuration")
     parser.add_argument("--sgw-responder", "--sgw-network", dest="sgw_responder", action="store_true",
                         help="start TBM DNS and TCP file receiver on an isolated lab network")
     parser.add_argument("--local-ip", type=ipaddress.IPv4Address,
@@ -89,7 +107,12 @@ def main(argv=None):
                        args.tls_port, args.listen_mapping, args.probe)
     if args.mode == "doip-check":
         if args.simulate_transfer or args.sgw_responder or any(network_options):
-            parser.error("--mode doip-check only accepts --doip-ip")
+            parser.error("--mode doip-check only accepts --doip-ip and --skip-network-setup")
+        try:
+            prepare_network(args)
+        except (OSError, RuntimeError, ValueError) as exc:
+            print(f"ERROR SGW network setup failed: {exc}")
+            return 1
         from tbm.sgw_com import SGW_IP, check_doip_connection
 
         try:
@@ -115,6 +138,11 @@ def main(argv=None):
         if name == hostname or name in records:
             parser.error(f"duplicate DNS hostname: {name}")
         records[name] = address
+    try:
+        prepare_network(args)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"ERROR SGW network setup failed: {exc}")
+        return 1
     from tbm import server_com
     from tbm.tbm_monitor import TbmMonitor
 
@@ -125,7 +153,11 @@ def main(argv=None):
         try:
             from tbm.sgw_responder import ANSWER_IP, DNS_IP, DNS_TTL, SGW_IP, TCP_PORT, SgwResponder
 
-            capture = args.capture or f"sgw-network-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.pcap"
+            if args.capture:
+                capture = args.capture
+            else:
+                ensure_output_dir(LOG_DIR)
+                capture = LOG_DIR / f"sgw-network-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.pcap"
             responder = SgwResponder(
                 lambda message: monitor.log("SGW", message),
                 dns_ip=str(args.local_ip or DNS_IP),
@@ -136,12 +168,17 @@ def main(argv=None):
                 hostname=hostname, records=records, ttl=args.dns_ttl if args.dns_ttl is not None else DNS_TTL,
                 cert=args.cert, key=args.key, client_ca=args.client_ca,
                 listen_mapping=args.listen_mapping, interface=args.interface or "eth0",
-                capture=capture, probe=args.probe, receive_dir=server_com.DOWNLOAD_DIR,
+                capture=capture, probe=args.probe, receive_dir=MANIFEST_DIR,
             )
             responder.start()
             monitor.shutdown_callbacks.append(responder.stop)
         except (ImportError, OSError, ValueError) as exc:
             monitor.log("TBM", f"ERROR SGW responder failed to start: {exc}")
+            try:
+                for path in monitor.save_default():
+                    print("Saved:", path)
+            except (OSError, ValueError) as save_error:
+                monitor.log("TBM", f"ERROR saving startup log: {save_error}")
             return 1
     try:
         monitor.run(server_com.connection_loop)

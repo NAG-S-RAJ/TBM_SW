@@ -12,6 +12,8 @@ from pathlib import Path
 from dnslib import A, QTYPE, RCODE, RR
 from dnslib.server import DNSLogger, DNSServer
 
+from .output_paths import MANIFEST_DIR, ensure_output_dir, set_file_owner
+
 
 HOSTNAME = "certmanager.stage.nafta.fcagsdp.com"
 DNS_IP = "192.168.4.35"
@@ -73,7 +75,7 @@ class SgwResponder:
         self.interface = interface
         self.capture = Path(capture) if capture is not None else None
         self.probe = probe
-        self.receive_dir = Path(receive_dir) if receive_dir is not None else Path.home() / "Downloads"
+        self.receive_dir = Path(receive_dir) if receive_dir is not None else MANIFEST_DIR
         self.capture_process = None
         self.capture_worker = None
         self.probe_worker = None
@@ -123,6 +125,7 @@ class SgwResponder:
                     raise OSError("tcpdump not found; install it before starting the SGW responder")
                 capture_filter = f"arp or (host {self.sgw_ip} and (udp port 53 or udp port 13400 or tcp))"
                 with self.capture.open("xb") as capture_file:
+                    set_file_owner(capture_file)
                     self.capture_process = subprocess.Popen(
                         ["tcpdump", "-i", self.interface, "-nn", "-s", "0", "-U", "-w", "-", capture_filter],
                         stdout=capture_file,
@@ -240,7 +243,7 @@ class SgwResponder:
                     return
                 self.report(f"TCP 3-way handshake complete with {peer[0]}:{peer[1]}; waiting for file")
                 self._receive_file(connection)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             if not self.stop_event.is_set():
                 label = "TLS handshake or read failed" if self.tls_context else "ERROR TCP file reception failed"
                 self.report(f"{label}: {exc}")
@@ -262,11 +265,12 @@ class SgwResponder:
                     if not self.stop_event.is_set():
                         self.report("TCP peer closed without sending file data")
                     return
-                self.receive_dir.mkdir(parents=True, exist_ok=True)
+                ensure_output_dir(self.receive_dir)
                 with tempfile.NamedTemporaryFile(
                     mode="wb", prefix="sgw-", suffix=".part", dir=self.receive_dir, delete=False
                 ) as output:
                     temporary_path = Path(output.name)
+                    set_file_owner(output)
                     size = 0
                     while not self.stop_event.is_set():
                         output.write(chunk)

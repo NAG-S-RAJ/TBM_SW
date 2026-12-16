@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
@@ -31,6 +32,7 @@ else:
     def enable_windows_proxy_auth(report=None):
         return None
 from .sgw_decoder import decode_frame, parse_hex_lines, parse_tshark_hex_lines
+from .output_paths import LOG_DIR, ensure_output_dir, set_file_owner
 
 IS_WINDOWS = os.name == "nt"
 SGW_MAC = os.getenv("SGW_MAC", "ec:fa:03:00:cb:11")
@@ -410,7 +412,7 @@ class TbmMonitor:
     # --------------------------------------------------------------------- save
 
     def default_file_name(self):
-        return f"TBM_{self.vin or self.name}_{self.started_at.strftime('%Y%m%d_%H%M%S')}.pcapng"
+        return f"TBM_{self.vin or self.name}_{self.started_at.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex}.pcapng"
 
     def save(self, target):
         target = os.path.abspath(os.path.expanduser(target))
@@ -422,12 +424,17 @@ class TbmMonitor:
             editcap = shutil.which("editcap") or (self._wireshark_tool("editcap") if IS_WINDOWS else None)
             source_format = os.path.splitext(self.capture_file)[1].lower()
             target_format = os.path.splitext(target)[1].lower()
+            if source_format != target_format and not editcap:
+                target = os.path.splitext(target)[0] + source_format
+                self.log("CAPTURE", f"editcap not found; capture saved in {source_format.lstrip('.')} format")
             if source_format != target_format and editcap:
+                with open(target, "xb") as capture:
+                    set_file_owner(capture)
                 subprocess.run([editcap, "-F", target_format.lstrip("."), self.capture_file, target], check=True)
             else:
-                shutil.copyfile(self.capture_file, target)
-                if source_format != target_format:
-                    self.log("CAPTURE", f"editcap not found; capture saved in {source_format.lstrip('.')} format")
+                with open(self.capture_file, "rb") as source, open(target, "xb") as capture:
+                    set_file_owner(capture)
+                    shutil.copyfileobj(source, capture)
             saved.append(target)
             if target.lower().endswith(".pcapng") and self.server_http_url:
                 try:
@@ -445,10 +452,15 @@ class TbmMonitor:
                     self.log("CAPTURE", f"Server upload failed: {type(error).__name__}: {error}")
                     saved.append("Server upload failed; dashboard ZIP will not contain this capture")
         log_file = os.path.splitext(target)[0] + ".log"
-        with self.lock, open(log_file, "w", encoding="utf-8") as file:
+        with self.lock, open(log_file, "x", encoding="utf-8") as file:
+            set_file_owner(file)
             file.write("\n".join(self.lines) + "\n")
         saved.append(log_file)
         return saved
+
+    def save_default(self):
+        ensure_output_dir(LOG_DIR)
+        return self.save(str(LOG_DIR / self.default_file_name()))
 
     def discard(self):
         if self.capture_file and os.path.exists(self.capture_file):
@@ -491,18 +503,19 @@ class TbmMonitor:
         self.log("TBM", "Running without a display. Press Ctrl+C to stop the TBM and save the capture.")
         stop_requested.wait()
         self._shutdown_connection()
-        name = input(f"\nSave capture as (empty = {self.default_file_name()}, '-' = discard): ").strip()
-        if name == "-":
-            self.discard()
-            print("Capture discarded.")
-        else:
-            for path in self.save(name or self.default_file_name()):
+        exit_code = 0
+        try:
+            for path in self.save_default():
                 print("Saved:", path)
-        os._exit(0)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.log("TBM", f"ERROR saving capture and logs: {error}; temporary capture: {self.capture_file}")
+            exit_code = 1
+        sys.stdout.flush()
+        os._exit(exit_code)
 
     def _run_window(self, stop_requested):
         import tkinter as tk
-        from tkinter import filedialog, messagebox, scrolledtext
+        from tkinter import messagebox, scrolledtext
 
         root = tk.Tk()
         root.title(f"TBM Monitor - {self.vin or self.name}")
@@ -538,22 +551,17 @@ class TbmMonitor:
             stop_button.configure(state="disabled", text="Stopping...")
             root.update_idletasks()
             self._shutdown_connection()
-            while True:
-                target = filedialog.asksaveasfilename(
-                    parent=root, title="Save TBM capture", initialfile=self.default_file_name(),
-                    defaultextension=".pcapng", filetypes=[("pcapng capture", "*.pcapng"), ("pcap capture", "*.pcap")])
-                if target:
-                    try:
-                        saved = self.save(target)
-                        messagebox.showinfo("Capture saved", "\n".join(saved), parent=root)
-                        break
-                    except Exception as error:
-                        messagebox.showerror("Save failed", str(error), parent=root)
-                elif messagebox.askyesno("Discard capture", "Discard the capture and logs?", parent=root):
-                    self.discard()
-                    break
+            exit_code = 0
+            try:
+                for path in self.save_default():
+                    self.log("TBM", f"Saved: {path}")
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                self.log("TBM", f"ERROR saving capture and logs: {error}; temporary capture: {self.capture_file}")
+                messagebox.showerror("Save failed", f"{error}\nTemporary capture: {self.capture_file}", parent=root)
+                exit_code = 1
             root.destroy()
-            os._exit(0)
+            sys.stdout.flush()
+            os._exit(exit_code)
 
         stop_button = tk.Button(toolbar, text="Stop TBM & Save", command=stop, bg="#78dbc5", fg="#10251f",
                                 activebackground="#a0ebd8", relief="flat", padx=12)
