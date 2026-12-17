@@ -86,23 +86,29 @@ def _ip_data(*args):
     return result[0]
 
 
-def _live_configuration_matches():
+def _live_configuration_matches(tbm_address=None):
+    if tbm_address is None:
+        tbm_address = TBM_ADDRESS
     link = _ip_data("link", "show", "dev", INTERFACE)
     addresses = _ip_data("-4", "addr", "show", "dev", INTERFACE)
     mac = link.get("address")
     entries = addresses.get("addr_info")
     if not isinstance(mac, str) or not isinstance(entries, list) or not all(isinstance(item, dict) for item in entries):
         raise RuntimeError(f"ip returned incomplete details for {INTERFACE}")
-    expected_ip, prefix = TBM_ADDRESS.split("/")
+    expected_ip, prefix = tbm_address.split("/")
     return (mac.lower() == TBM_MAC and
             any(entry.get("local") == expected_ip and entry.get("prefixlen") == int(prefix)
                 for entry in entries))
 
 
-def configure_network(report):
+def configure_network(report, local_ip=None, sgw_ip=None):
     if os.geteuid() != 0:
         raise RuntimeError("automatic SGW network setup requires sudo; use --skip-network-setup to skip it")
 
+    # Use custom IPs if provided, otherwise use defaults
+    tbm_address = local_ip if local_ip else TBM_ADDRESS
+    sgw_address = sgw_ip if sgw_ip else SGW_ADDRESS
+    
     report("Killing conflicting network processes...")
     _kill_conflicting_processes(report)
     time.sleep(1)  # Wait for processes to fully terminate
@@ -114,22 +120,22 @@ def configure_network(report):
     method = _profile_value("ipv4.method")
     addresses = _profile_value("ipv4.addresses")
     mac = _profile_value("802-3-ethernet.cloned-mac-address")
-    changed = (method != "manual" or addresses != TBM_ADDRESS or mac.lower() != TBM_MAC)
+    changed = (method != "manual" or addresses != tbm_address or mac.lower() != TBM_MAC)
     if changed:
         report(f"Updating NetworkManager profile {PROFILE!r}; existing IPv4 addresses will be replaced")
         _run("nmcli", "connection", "modify", "id", PROFILE,
-             "ipv4.method", "manual", "ipv4.addresses", TBM_ADDRESS,
+             "ipv4.method", "manual", "ipv4.addresses", tbm_address,
              "802-3-ethernet.cloned-mac-address", TBM_MAC)
 
-    if changed or active != PROFILE or not _live_configuration_matches():
+    if changed or active != PROFILE or not _live_configuration_matches(tbm_address):
         report(f"Reactivating {PROFILE!r} on {INTERFACE}; the connection may briefly drop")
         _run("nmcli", "connection", "up", "id", PROFILE, "ifname", INTERFACE)
-        if not _live_configuration_matches():
-            raise RuntimeError(f"{INTERFACE} does not have {TBM_ADDRESS} and MAC {TBM_MAC} after activation")
+        if not _live_configuration_matches(tbm_address):
+            raise RuntimeError(f"{INTERFACE} does not have {tbm_address} and MAC {TBM_MAC} after activation")
 
-    route = _ip_data("route", "get", SGW_ADDRESS)
+    route = _ip_data("route", "get", sgw_address)
     if route.get("dev") != INTERFACE or route.get("gateway"):
-        raise RuntimeError(f"SGW {SGW_ADDRESS} is not directly routed through {INTERFACE}")
-    _run("ip", "neigh", "replace", SGW_ADDRESS, "lladdr", SGW_MAC, "nud", "permanent", "dev", INTERFACE)
-    report(f"SGW network ready: {INTERFACE} {TBM_ADDRESS} ({TBM_MAC}); "
-           f"neighbor {SGW_ADDRESS} ({SGW_MAC})")
+        raise RuntimeError(f"SGW {sgw_address} is not directly routed through {INTERFACE}")
+    _run("ip", "neigh", "replace", sgw_address, "lladdr", SGW_MAC, "nud", "permanent", "dev", INTERFACE)
+    report(f"SGW network ready: {INTERFACE} {tbm_address} ({TBM_MAC}); "
+           f"neighbor {sgw_address} ({SGW_MAC})")

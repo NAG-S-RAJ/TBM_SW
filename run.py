@@ -58,11 +58,21 @@ def prepare_network(args):
 
     if not network_setup.is_raspberry_pi():
         return
-    if args.local_ip and str(args.local_ip) != network_setup.TBM_ADDRESS.split("/")[0]:
-        raise ValueError("custom --local-ip conflicts with automatic network setup; use --skip-network-setup")
-    if args.sgw_ip and str(args.sgw_ip) != network_setup.SGW_ADDRESS:
-        raise ValueError("custom --sgw-ip conflicts with automatic network setup; use --skip-network-setup")
-    network_setup.configure_network(lambda message: print(f"[NETWORK] {message}", flush=True))
+    
+    # Build custom IP addresses if provided
+    local_ip = None
+    sgw_ip = None
+    
+    if args.local_ip:
+        local_ip = f"{args.local_ip}/24"
+    if args.sgw_ip:
+        sgw_ip = str(args.sgw_ip)
+    
+    network_setup.configure_network(
+        lambda message: print(f"[NETWORK] {message}", flush=True),
+        local_ip=local_ip,
+        sgw_ip=sgw_ip
+    )
 
 
 def main(argv=None):
