@@ -385,3 +385,17 @@ class SgwResponder:
             handler.join(timeout=2)
             if handler.is_alive():
                 self.report("ERROR SGW connection handler did not stop")
+        
+        # Auto-recover network services that were killed during setup
+        self._restore_network_services()
+    
+    def _restore_network_services(self):
+        """Restart network services that were stopped during network setup."""
+        services_to_restore = ["systemd-resolved", "dnsmasq"]
+        for service_name in services_to_restore:
+            try:
+                subprocess.run(["systemctl", "start", service_name], 
+                             capture_output=True, text=True, timeout=5, check=False)
+                self.report(f"Restored network service: {service_name}")
+            except Exception as exc:
+                self.report(f"WARNING: Could not restore {service_name}: {exc}")
