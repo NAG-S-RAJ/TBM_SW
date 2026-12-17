@@ -6,7 +6,7 @@ from pathlib import Path
 
 TBM_DIR = Path(__file__).resolve().parent.parent
 LOG_DIR = TBM_DIR.parent / "Logs"
-MANIFEST_DIR = TBM_DIR.parent / "Manifest"
+MANIFEST_DIR = TBM_DIR.parent / "Manifests"
 
 
 def sudo_owner():

@@ -76,6 +76,7 @@ class SgwResponder:
         self.capture = Path(capture) if capture is not None else None
         self.probe = probe
         self.receive_dir = Path(receive_dir) if receive_dir is not None else MANIFEST_DIR
+        self.files_received = 0  # Track received files for hw-manifest vs sw-manifest
         self.capture_process = None
         self.capture_worker = None
         self.probe_worker = None
@@ -265,9 +266,16 @@ class SgwResponder:
                     if not self.stop_event.is_set():
                         self.report("TCP peer closed without sending file data")
                     return
+                # Determine file name based on file count
+                self.files_received += 1
+                if self.files_received == 1:
+                    file_name = "hw-manifest"
+                else:
+                    file_name = "sw-manifest"
+                
                 ensure_output_dir(self.receive_dir)
                 with tempfile.NamedTemporaryFile(
-                    mode="wb", prefix="sgw-", suffix=".part", dir=self.receive_dir, delete=False
+                    mode="wb", prefix=f"{file_name}-", suffix=".part", dir=self.receive_dir, delete=False
                 ) as output:
                     temporary_path = Path(output.name)
                     set_file_owner(output)
@@ -285,9 +293,9 @@ class SgwResponder:
                             break
                     if self.stop_event.is_set():
                         return
-                final_path = temporary_path.with_suffix(".bin")
+                final_path = temporary_path.with_stem(file_name).with_suffix(".bin")
                 os.link(temporary_path, final_path)
-                self.report(f"TCP file received: {final_path} ({size} bytes); no acknowledgement sent")
+                self.report(f"TCP file received [{file_name}]: {final_path} ({size} bytes); no acknowledgement sent")
                 return
         finally:
             if temporary_path is not None:
