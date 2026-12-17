@@ -24,7 +24,6 @@ CONFLICTING_PROCESSES = [
     "systemd-resolved", # systemd resolver
     "dhcpcd",          # DHCP client
     "wpa_supplicant",  # WiFi connection
-    "NetworkManager",  # Network manager
 ]
 
 
@@ -51,6 +50,17 @@ def _run(*command):
 
 def _kill_conflicting_processes(report):
     """Kill processes that would interfere with network setup."""
+    # First, try to stop systemd services (they auto-restart after SIGTERM)
+    systemd_services = ["systemd-resolved", "dnsmasq"]
+    for service_name in systemd_services:
+        try:
+            subprocess.run(["systemctl", "stop", service_name], 
+                          capture_output=True, text=True, timeout=5)
+            report(f"Stopped systemd service: {service_name}")
+        except Exception as exc:
+            report(f"WARNING: Could not stop {service_name}: {exc}")
+    
+    # Kill remaining processes
     for process_name in CONFLICTING_PROCESSES:
         try:
             result = subprocess.run(["pgrep", "-f", process_name], capture_output=True, text=True, timeout=5)
@@ -109,9 +119,17 @@ def configure_network(report, local_ip=None, sgw_ip=None):
     tbm_address = local_ip if local_ip else TBM_ADDRESS
     sgw_address = sgw_ip if sgw_ip else SGW_ADDRESS
     
+    # Validate interface exists before proceeding
+    try:
+        _run("ip", "link", "show", "dev", INTERFACE)
+    except RuntimeError:
+        raise RuntimeError(f"Interface {INTERFACE} not found; available interfaces: "
+                          "run 'ip link show' or use --interface to specify a different interface")
+    
     report("Killing conflicting network processes...")
     _kill_conflicting_processes(report)
-    time.sleep(1)  # Wait for processes to fully terminate
+    report("Waiting for processes to terminate and release network resources...")
+    time.sleep(5)  # Increased from 1 second to allow proper cleanup
 
     active = _run("nmcli", "--escape", "no", "-g", "GENERAL.CONNECTION", "device", "show", INTERFACE)
     if active not in ("", "--", PROFILE):
@@ -139,3 +157,15 @@ def configure_network(report, local_ip=None, sgw_ip=None):
     _run("ip", "neigh", "replace", sgw_address, "lladdr", SGW_MAC, "nud", "permanent", "dev", INTERFACE)
     report(f"SGW network ready: {INTERFACE} {tbm_address} ({TBM_MAC}); "
            f"neighbor {sgw_address} ({SGW_MAC})")
+    
+    # Verify SGW is reachable
+    try:
+        result = subprocess.run(["ping", "-c", "1", "-W", "2", sgw_address], 
+                               capture_output=True, text=True, timeout=5)
+        if result.returncode == 0:
+            report(f"SGW {sgw_address} is reachable ✓")
+        else:
+            report(f"WARNING: SGW {sgw_address} did not respond to ping; "
+                  f"verify network cable and SGW firmware is running")
+    except Exception as exc:
+        report(f"WARNING: Could not ping SGW: {exc}")
