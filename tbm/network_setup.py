@@ -2,8 +2,10 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -13,6 +15,17 @@ TBM_ADDRESS = "192.168.4.35/24"
 TBM_MAC = "ec:fa:03:00:c6:11"
 SGW_ADDRESS = "192.168.4.112"
 SGW_MAC = "ec:fa:03:00:cb:11"
+
+# Processes to kill before network setup to prevent conflicts
+CONFLICTING_PROCESSES = [
+    "dnsmq",           # DNS masquerader
+    "dnsmasq",         # DHCP/DNS server
+    "named",           # BIND DNS
+    "systemd-resolved", # systemd resolver
+    "dhcpcd",          # DHCP client
+    "wpa_supplicant",  # WiFi connection
+    "NetworkManager",  # Network manager
+]
 
 
 def is_raspberry_pi():
@@ -34,6 +47,29 @@ def _run(*command):
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"{command[0]} timed out") from exc
     return result.stdout.strip()
+
+
+def _kill_conflicting_processes(report):
+    """Kill processes that would interfere with network setup."""
+    for process_name in CONFLICTING_PROCESSES:
+        try:
+            result = subprocess.run(["pgrep", "-f", process_name], capture_output=True, text=True, timeout=5)
+            if result.returncode == 0:
+                pids = result.stdout.strip().split("\n")
+                for pid in pids:
+                    if pid and pid.isdigit():
+                        try:
+                            os.kill(int(pid), signal.SIGTERM)
+                            report(f"Terminated {process_name} (PID {pid})")
+                            time.sleep(0.5)
+                        except ProcessLookupError:
+                            pass
+                        except OSError as exc:
+                            report(f"WARNING: Failed to kill {process_name} (PID {pid}): {exc}")
+        except subprocess.TimeoutExpired:
+            report(f"WARNING: pgrep {process_name} timed out")
+        except Exception as exc:
+            report(f"WARNING: Could not check for {process_name}: {exc}")
 
 
 def _profile_value(field):
@@ -66,6 +102,10 @@ def _live_configuration_matches():
 def configure_network(report):
     if os.geteuid() != 0:
         raise RuntimeError("automatic SGW network setup requires sudo; use --skip-network-setup to skip it")
+
+    report("Killing conflicting network processes...")
+    _kill_conflicting_processes(report)
+    time.sleep(1)  # Wait for processes to fully terminate
 
     active = _run("nmcli", "--escape", "no", "-g", "GENERAL.CONNECTION", "device", "show", INTERFACE)
     if active not in ("", "--", PROFILE):
