@@ -479,7 +479,7 @@ class TbmMonitor:
         signal.signal(signal.SIGTERM, lambda *_: stop_requested.set())
         if IS_WINDOWS or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
             try:
-                self._run_window(stop_requested)
+                self._run_window(stop_requested, connection_loop)
                 return
             except ImportError:
                 self.log("TBM", "tkinter not available (sudo apt install python3-tk); using terminal mode")
@@ -514,7 +514,7 @@ class TbmMonitor:
         sys.stdout.flush()
         os._exit(exit_code)
 
-    def _run_window(self, stop_requested):
+    def _run_window(self, stop_requested, connection_loop):
         import tkinter as tk
         from tkinter import messagebox
 
@@ -557,8 +557,8 @@ class TbmMonitor:
         btn_frame = tk.Frame(topbar_content, bg=surface)
         btn_frame.pack(side="right", fill="y", padx=(20, 0))
         
-        tbm_process = None
         is_running = [True]
+        connection_thread = [None]
         
         def stop_tbm():
             """Stop TBM and save logs (keeps monitor open)"""
@@ -588,6 +588,7 @@ class TbmMonitor:
                 return
             
             run_button.configure(state="disabled")
+            stop_button.configure(state="disabled")
             self.log("TBM", "▶ Starting TBM...")
             root.update_idletasks()
             
@@ -597,14 +598,35 @@ class TbmMonitor:
             self.sgw_packets = 0
             self.server_connected = False
             self.approved = False
+            self.tbm_pending = []
+            self.tbm_dropped = 0
+            self.sgw_pending = []
+            self.sgw_dropped = 0
             
             self.start_capture()
+            
+            def restart_connection():
+                connection_loop()
+            
+            connection_thread[0] = threading.Thread(target=restart_connection, daemon=True)
+            connection_thread[0].start()
+            
             self.log("TBM", "✓ TBM Restarted")
             stop_button.configure(state="normal")
             run_button.configure(state="normal")
         
         def on_window_close():
             """Close monitor window"""
+            if is_running[0]:
+                self._shutdown_connection()
+            root.destroy()
+            sys.stdout.flush()
+            os._exit(0)
+        
+        def exit_monitor():
+            """Exit monitor when stop is requested"""
+            if is_running[0]:
+                self._shutdown_connection()
             root.destroy()
             sys.stdout.flush()
             os._exit(0)
